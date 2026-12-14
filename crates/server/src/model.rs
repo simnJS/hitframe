@@ -276,7 +276,18 @@ pub struct Skin {
     #[serde(flatten)]
     pub reference: SkinRef,
     pub author: String,
+    pub source: SkinSource,
     pub preview_url: Option<String>,
+    pub popularity: Option<u64>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkinSource {
+    Builtin,
+    Catalog,
+    Upload,
 }
 
 impl Default for Skin {
@@ -287,7 +298,10 @@ impl Default for Skin {
                 name: "Default".into(),
             },
             author: "osu-replay".into(),
+            source: SkinSource::Builtin,
             preview_url: None,
+            popularity: None,
+            tags: Vec::new(),
         }
     }
 }

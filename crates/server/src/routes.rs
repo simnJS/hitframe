@@ -30,7 +30,7 @@ use crate::{
         BEATMAP_LIMIT, MULTIPART_OVERHEAD, REPLAY_LIMIT, SKIN_LIMIT, inspect_beatmap, inspect_skin,
         multipart_error, parse_options, parse_replay, persist, read_text, save_field,
     },
-    model::{ApiError, ApiResult, RenderStatus, Status, valid_id},
+    model::{ApiError, ApiResult, RenderStatus, Skin, Status, valid_id},
     osu,
     store::{JobInput, StatusUpdate, create_id_dir},
     stream,
@@ -70,6 +70,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(index))
         .route("/v/{id}", get(share))
         .route("/media/{file}", get(media))
+        .route("/media/skins/{id}/preview.jpg", get(skin_preview))
         .route("/media/{id}/stream/{file}", get(stream_file))
         .nest_service(
             "/static",
@@ -141,7 +142,6 @@ async fn start_render(
 
     let options = parse_options(options.as_deref())?;
     let skin = app
-        .store
         .skin(skin_id.as_deref().unwrap_or("default"))
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::bad("Unknown skin_id."))?;
@@ -280,8 +280,41 @@ async fn stats(State(app): AppState) -> ApiResult<impl IntoResponse> {
 }
 
 async fn skins(State(app): AppState) -> ApiResult<impl IntoResponse> {
-    let skins = app.store.skins().map_err(ApiError::internal)?;
+    let uploads = app.store.uploaded_skins().map_err(ApiError::internal)?;
+    let skins: Vec<_> = std::iter::once(Skin::default())
+        .chain(app.catalog.entries().map(crate::catalog::Entry::describe))
+        .chain(uploads)
+        .map(|mut skin| {
+            if !app.catalog.needs_download(&skin.reference.id) {
+                skin.preview_url = app.previews.url(&skin.reference.id);
+            }
+            skin
+        })
+        .collect();
     Ok(Json(json!({ "skins": skins })))
+}
+
+async fn skin_preview(
+    State(app): AppState,
+    RoutePath(id): RoutePath<String>,
+    req: Request,
+) -> ApiResult<Response> {
+    if app.catalog.needs_download(&id) || app.skin(&id).map_err(ApiError::internal)?.is_none() {
+        return Err(ApiError::missing());
+    }
+    let mut response = ServeFile::new(app.previews.path(&id))
+        .try_call(req)
+        .await
+        .map_err(ApiError::internal)?
+        .into_response();
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(ApiError::missing());
+    }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }
 
 async fn add_skin(
@@ -310,17 +343,21 @@ async fn add_skin(
     {
         return Err(ApiError::bad("Provide one skin file."));
     }
-    let skin = tokio::task::spawn_blocking(move || {
+    let store_app = app.clone();
+    let mut skin = tokio::task::spawn_blocking(move || {
         let metadata = inspect_skin(&file, name).map_err(|error| {
             tracing::debug!(%error, "invalid skin");
             ApiError::bad("Upload a valid .osk skin archive.")
         })?;
-        app.store
-            .add_skin(&app.paths, file, metadata)
+        store_app
+            .store
+            .add_skin(&store_app.paths, file, metadata)
             .map_err(ApiError::internal)
     })
     .await
     .map_err(ApiError::internal)??;
+    skin.preview_url = app.previews.url(&skin.reference.id);
+    app.previews.schedule(&skin.reference.id);
     Ok((StatusCode::CREATED, Json(skin)))
 }
 

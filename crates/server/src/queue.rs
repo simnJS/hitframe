@@ -28,7 +28,7 @@ pub async fn dispatch(app: Arc<App>, concurrency: usize) {
             .acquire_owned()
             .await
             .expect("render semaphore open");
-        match app.store.next() {
+        match app.store.next(|id| app.catalog.needs_download(id)) {
             Ok(Some((render, input))) => {
                 let app = app.clone();
                 tokio::spawn(async move {
@@ -69,6 +69,19 @@ async fn run_job(app: Arc<App>, mut render: RenderStatus, input: JobInput) {
             }
         }
 
+        let skin = if let Some(entry) = app.catalog.entry(&render.skin.id) {
+            Some(app.catalog.ensure(entry).await.map_err(|error| {
+                tracing::warn!(id = entry.id(), %error, "catalog skin download failed");
+                ApiError::new(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "skin_download_failed",
+                    "The catalog skin could not be downloaded. Try again later.",
+                )
+            })?)
+        } else {
+            (render.skin.id != "default")
+                .then(|| app.paths.skins.join(&render.skin.id).join("skin.osk"))
+        };
         let beatmap_path = if let Some(set) = input.beatmapset_id {
             let (path, beatmap) =
                 cached_beatmap(&app, set, &render.replay.beatmap_md5, &input).await?;
@@ -96,8 +109,7 @@ async fn run_job(app: Arc<App>, mut render: RenderStatus, input: JobInput) {
         let job = RenderJob {
             replay: dir.join("replay.osr"),
             beatmap: beatmap_path,
-            skin: (render.skin.id != "default")
-                .then(|| app.paths.skins.join(&render.skin.id).join("skin.osk")),
+            skin,
             output: output.clone(),
             thumbnail: Some(thumbnail.clone()),
             stream_dir: Some(stream_dir.clone()),

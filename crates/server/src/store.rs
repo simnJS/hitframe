@@ -13,7 +13,7 @@ use tokio::sync::{Notify, watch};
 use crate::{
     download::MirrorMap,
     files::{Paths, SkinMetadata, persist},
-    model::{RenderStatus, Skin, SkinRef, Status, random_id},
+    model::{RenderStatus, Skin, SkinRef, SkinSource, Status, random_id},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -113,7 +113,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn next(&self) -> anyhow::Result<Option<(RenderStatus, JobInput)>> {
+    pub fn next(
+        &self,
+        needs_skin: impl FnOnce(&str) -> bool,
+    ) -> anyhow::Result<Option<(RenderStatus, JobInput)>> {
         let mut inner = self.lock();
         let Some(id) = inner.queue.front() else {
             return Ok(None);
@@ -127,7 +130,7 @@ impl Store {
                 })?;
         let input: JobInput = serde_json::from_str(&input)?;
         render.queue_position = None;
-        render.status = if input.beatmapset_id.is_some() {
+        render.status = if input.beatmapset_id.is_some() || needs_skin(&render.skin.id) {
             Status::Downloading
         } else {
             Status::Rendering
@@ -245,16 +248,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn skins(&self) -> anyhow::Result<Vec<Skin>> {
+    pub fn uploaded_skins(&self) -> anyhow::Result<Vec<Skin>> {
         let inner = self.lock();
         let mut query = inner
             .db
-            .prepare("SELECT id, name, author FROM skins ORDER BY rowid")?;
-        let mut skins = vec![Skin::default()];
-        for skin in query.query_map([], read_skin)? {
-            skins.push(skin?);
-        }
-        Ok(skins)
+            .prepare("SELECT id, name, author FROM skins ORDER BY rowid DESC")?;
+        Ok(query.query_map([], read_skin)?.collect::<Result<_, _>>()?)
     }
 
     pub fn skin(&self, id: &str) -> anyhow::Result<Option<SkinRef>> {
@@ -304,7 +303,10 @@ impl Store {
                     name: meta.name,
                 },
                 author: meta.author,
+                source: SkinSource::Upload,
                 preview_url: None,
+                popularity: None,
+                tags: Vec::new(),
             })
         })();
         if result.is_err() {
@@ -336,7 +338,10 @@ fn read_skin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Skin> {
             name: row.get(1)?,
         },
         author: row.get(2)?,
+        source: SkinSource::Upload,
         preview_url: None,
+        popularity: None,
+        tags: Vec::new(),
     })
 }
 

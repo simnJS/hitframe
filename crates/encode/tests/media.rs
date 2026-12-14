@@ -86,6 +86,7 @@ fn encode_rgba_and_yuv420p_with_audio() -> Result<()> {
                 codec: Codec::H264,
                 quality: Quality::Standard,
                 hardware: false,
+                stream_dir: None,
                 output: output.clone(),
             },
             Some(&audio),
@@ -135,6 +136,7 @@ fn reports_ffmpeg_stderr_on_failure() -> Result<()> {
         codec: Codec::H264,
         quality: Quality::Standard,
         hardware: false,
+        stream_dir: None,
         output: dir.path().join("missing/video.mp4"),
     };
     let encoder = VideoEncoder::start(&opts, None)?;

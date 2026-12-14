@@ -332,14 +332,13 @@ fn decode_audio(path: &Path) -> Vec<f32> {
     samples.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
-/// Hitsounds only (music muted): every sound starts within a couple of ms of
-/// the video time of its hit, so what is heard matches the frame shown.
-#[test]
-#[ignore = "needs testdata/cache/757410.osz (./scripts/fetch-testdata.sh); slow"]
-fn sad_replay_audio_in_sync() {
-    let (mut job, dir) = sad_job("sad-sync");
-    job.options.render.width = 640;
-    job.options.render.height = 360;
+/// Render 12 s of `job`'s play from just before its first object with the
+/// music muted, and check that every hitsound starts within a few ms of the
+/// video time of its hit (what is heard matches the frame shown, DT/HT
+/// included). Returns the measured offsets (s).
+fn check_hitsound_sync(mut job: RenderJob) -> Vec<f64> {
+    job.options.render.width = 320;
+    job.options.render.height = 180;
     job.options.music_volume = 0.0;
     job.options.hitsound_volume = 1.0;
     let cancel = AtomicBool::new(false);
@@ -347,7 +346,7 @@ fn sad_replay_audio_in_sync() {
     let sim = &play.sim;
     let rate = sim.difficulty.clock_rate;
     let start = sim.first_object_time() - 1000.0;
-    let end = start + 12_000.0;
+    let end = start + 12_000.0 * rate;
     let video = VideoJob {
         output: job.output.clone(),
         thumbnail: None,
@@ -364,52 +363,159 @@ fn sad_replay_audio_in_sync() {
     }
     let audio = decode_audio(&job.output);
     let rate_hz = 48_000.0;
-    // Onset: first sample above a fraction of the loudest one around the
-    // expected time; only sounds with silence before them are measured.
+    let video_s = (end - start) / rate / 1000.0;
     let times: Vec<f64> = sim
         .hitsounds
         .iter()
         .map(|h| (h.time - start) / rate / 1000.0)
-        .filter(|&t| t > 0.1 && t < (end - start) / rate / 1000.0 - 0.1)
+        .filter(|&t| t > 0.1 && t < video_s - 0.1)
         .collect();
+    // Onset: first sample well above the level before it, around the
+    // expected time. Only sounds that start out of (near) silence are
+    // measured: not those in the tail of a previous one.
+    let level = |a: f64, b: f64| {
+        let (a, b) = (
+            (a * rate_hz) as usize,
+            ((b * rate_hz) as usize).min(audio.len()),
+        );
+        audio[a.min(b)..b].iter().fold(0f32, |m, x| m.max(x.abs()))
+    };
     let mut deltas = Vec::new();
     for (i, &t) in times.iter().enumerate() {
-        if i > 0 && t - times[i - 1] < 0.12 {
+        if i > 0 && t - times[i - 1] < 0.1 {
             continue;
         }
-        let lo = ((t - 0.05) * rate_hz) as usize;
-        let hi = (((t + 0.05) * rate_hz) as usize).min(audio.len());
-        let peak = audio[lo..hi].iter().fold(0f32, |m, x| m.max(x.abs()));
-        if peak < 0.01 {
+        let peak = level(t - 0.04, t + 0.04);
+        let before = level(t - 0.04, t - 0.015);
+        if peak < 0.01 || before > peak * 0.1 {
             continue;
         }
-        let onset = audio[lo..hi]
+        let lo = ((t - 0.04) * rate_hz) as usize;
+        let threshold = (peak * 0.2).max(before * 2.0);
+        let onset = audio[lo..]
             .iter()
-            .position(|x| x.abs() > peak * 0.2)
+            .position(|x| x.abs() > threshold)
             .unwrap()
             + lo;
         deltas.push(onset as f64 / rate_hz - t);
     }
     eprintln!(
-        "{} hitsounds measured, onset - hit (ms): {:?}",
-        deltas.len(),
+        "{}: onset - hit (ms): {:?}",
+        job.replay.display(),
         deltas
             .iter()
             .map(|d| (d * 1000.0).round())
             .collect::<Vec<_>>()
     );
-    assert!(
-        deltas.len() >= 10,
-        "only {} hitsounds measured",
-        deltas.len()
+    if deltas.len() >= 5 {
+        let mut sorted = deltas.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        assert!(
+            median.abs() < 0.005,
+            "{}: audio is {:.1} ms off the video",
+            job.replay.display(),
+            median * 1000.0
+        );
+    }
+    // All hits, dense streams included: the shift of the audio that best
+    // lines the sound onsets (rises of the 1 ms envelope) up with the hits.
+    let envelope: Vec<f32> = audio
+        .chunks(48)
+        .map(|c| c.iter().fold(0f32, |m, x| m.max(x.abs())))
+        .collect();
+    let rise: Vec<f32> = envelope
+        .windows(2)
+        .map(|w| (w[1] - w[0]).max(0.0))
+        .collect();
+    let score = |lag: i64| -> f32 {
+        times
+            .iter()
+            .filter_map(|t| usize::try_from((t * 1000.0).round() as i64 + lag - 1).ok())
+            .filter_map(|k| rise.get(k.saturating_sub(1)..(k + 2).min(rise.len())))
+            .map(|w| w.iter().fold(0f32, |m, x| m.max(*x)))
+            .sum()
+    };
+    let best = (-60..=60)
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .unwrap();
+    eprintln!(
+        "{}: {} hits, best audio shift {best} ms",
+        job.replay.display(),
+        times.len()
     );
-    let mut sorted = deltas.clone();
-    sorted.sort_by(f64::total_cmp);
-    let median = sorted[sorted.len() / 2];
     assert!(
-        median.abs() < 0.005,
-        "audio is {:.1} ms off the video",
-        median * 1000.0
+        best.abs() <= 3,
+        "{}: hitsound onsets line up best {best} ms off the hits",
+        job.replay.display()
     );
+    deltas
+}
+
+#[test]
+#[ignore = "needs testdata/cache/757410.osz (./scripts/fetch-testdata.sh); slow"]
+fn sad_replay_audio_in_sync() {
+    let (job, dir) = sad_job("sad-sync");
+    check_hitsound_sync(job);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every replay of testdata/replays whose beatmap set is in testdata/cache
+/// (mods, DT/HT clock rates, stable and lazer): renders, in sync.
+#[test]
+#[ignore = "needs testdata/cache (./scripts/fetch-testdata.sh); slow"]
+fn testdata_replays_render_in_sync() {
+    let root = root();
+    let mut sets: Vec<PathBuf> = std::fs::read_dir(root.join("testdata/cache"))
+        .expect("testdata/cache missing: run ./scripts/fetch-testdata.sh")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "osz"))
+        .collect();
+    sets.sort();
+    let mut replays: Vec<PathBuf> = std::fs::read_dir(root.join("testdata/replays"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "osr"))
+        .collect();
+    replays.sort();
+    let mut rendered = 0;
+    for replay in replays {
+        let parsed = osu_pipeline::osr::parse(&std::fs::read(&replay).unwrap()).unwrap();
+        let name = replay.file_stem().unwrap().to_string_lossy().into_owned();
+        let dir = scratch(&format!("sync-{name}"));
+        let probe_dir = dir.join("probe");
+        let Some(set) = sets
+            .iter()
+            .find(|set| osu_pipeline::locate_beatmap(set, &parsed.beatmap_md5, &probe_dir).is_ok())
+        else {
+            eprintln!("{name}: beatmap set not in testdata/cache, skipped");
+            std::fs::remove_dir_all(&dir).unwrap();
+            continue;
+        };
+        let job = RenderJob {
+            replay: replay.clone(),
+            beatmap: set.clone(),
+            skin: None,
+            output: dir.join("out.mp4"),
+            thumbnail: None,
+            stream_dir: None,
+            work_dir: dir.join("work"),
+            options: RenderOptions::default(),
+        };
+        let deltas = check_hitsound_sync(job);
+        let mut sorted = deltas.clone();
+        sorted.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name} (+{:?}): {} hitsounds, median onset - hit {:.1} ms",
+            parsed.mods,
+            deltas.len(),
+            sorted[sorted.len() / 2] * 1000.0
+        );
+        rendered += 1;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(
+        rendered >= 1,
+        "no testdata replay has its beatmap set in testdata/cache"
+    );
 }

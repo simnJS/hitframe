@@ -70,12 +70,28 @@ fn finish_chunk(mut sink: ChunkSink, frames: usize, luma: u8) -> Result<()> {
     sink.finish()
 }
 
+fn check_playlist_header(playlist: &str) {
+    assert!(playlist.starts_with("#EXTM3U\n"));
+    assert!(
+        playlist.lines().all(|line| line == line.trim_start()),
+        "playlist contains leading whitespace:\n{playlist}"
+    );
+    for tag in [
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:EVENT",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+    ] {
+        assert!(playlist.lines().any(|line| line == tag), "missing {tag}");
+    }
+}
+
 fn wait_for_segments(path: &Path, count: usize) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(playlist) = fs::read_to_string(path)
             && playlist.matches("#EXTINF:").count() >= count
         {
+            check_playlist_header(&playlist);
             assert!(!playlist.contains("#EXT-X-ENDLIST"));
             return Ok(playlist);
         }
@@ -112,9 +128,7 @@ fn check_outputs(opts: &VideoOptions, frames: usize, durations: &[f64]) -> Resul
     let root = opts.stream_dir.as_deref().unwrap();
     let path = root.join("stream.m3u8");
     let playlist = fs::read_to_string(&path)?;
-    assert!(playlist.starts_with("#EXTM3U\n"));
-    assert!(playlist.contains("#EXT-X-PLAYLIST-TYPE:EVENT\n"));
-    assert!(playlist.contains("#EXT-X-INDEPENDENT-SEGMENTS\n"));
+    check_playlist_header(&playlist);
     assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
     let expected = frames as f64 / f64::from(opts.fps);
     let lengths: Vec<f64> = playlist

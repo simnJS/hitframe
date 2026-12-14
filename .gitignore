@@ -7,3 +7,7 @@ Cargo.lock
 *.mp4
 *.wav
 .env
+# AGPL-3.0 fixtures from circleguard/circlecore: fetched by scripts/fetch-testdata.sh, not committed
+/testdata/replays/chiisana-hibi-hdhrdtfl-stable.osr
+/testdata/replays/yoru-no-kodomo-hddt-stable.osr
+/testdata/replays/owari-to-hajimari-nomod-stable.osr

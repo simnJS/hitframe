@@ -328,10 +328,8 @@ fn decode_audio(path: &Path) -> Vec<f32> {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    out.stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
+    let (samples, _) = out.stdout.as_chunks::<4>();
+    samples.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
 /// Hitsounds only (music muted): every sound starts within a couple of ms of

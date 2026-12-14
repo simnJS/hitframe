@@ -149,6 +149,7 @@ pub fn render(
     cancel: &AtomicBool,
 ) -> anyhow::Result<RenderSummary> {
     let started = Instant::now();
+    job.options.validate()?;
     let _work = WorkDir::new(&job.work_dir)?;
     let mut progress = Reporter::new(on_progress);
     let (play, replay) = prepare_play(job, &mut progress, cancel)?;
@@ -381,29 +382,48 @@ fn load_background(dir: &Path, name: &str) -> Option<RgbaImage> {
     }
 }
 
-/// Renderer settings for `job`, checked.
+impl RenderOptions {
+    /// Check the values the pipeline cannot render (odd or huge sizes, frame
+    /// rate out of range, volumes out of 0..=1).
+    pub fn validate(&self) -> Result<()> {
+        let r = &self.render;
+        ensure!(
+            r.width >= 2
+                && r.height >= 2
+                && r.width.is_multiple_of(2)
+                && r.height.is_multiple_of(2),
+            "the video size must be even (got {}x{})",
+            r.width,
+            r.height
+        );
+        ensure!(
+            r.width <= 8192 && r.height <= 8192,
+            "the video size is too large ({}x{}, 8192 at most)",
+            r.width,
+            r.height
+        );
+        ensure!(
+            (1..=1000).contains(&r.fps),
+            "the frame rate must be between 1 and 1000 (got {})",
+            r.fps
+        );
+        for (name, v) in [
+            ("music", self.music_volume),
+            ("hitsound", self.hitsound_volume),
+        ] {
+            ensure!(
+                (0.0..=1.0).contains(&v),
+                "the {name} volume must be between 0 and 1 (got {v})"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Renderer settings for `options`, checked.
 fn render_settings(play: &Play, options: &RenderOptions) -> Result<RenderSettings> {
+    options.validate()?;
     let mut settings = options.render.clone();
-    ensure!(
-        settings.width >= 2
-            && settings.height >= 2
-            && settings.width.is_multiple_of(2)
-            && settings.height.is_multiple_of(2),
-        "the video size must be even (got {}x{})",
-        settings.width,
-        settings.height
-    );
-    ensure!(
-        settings.width <= 8192 && settings.height <= 8192,
-        "the video size is too large ({}x{}, 8192 at most)",
-        settings.width,
-        settings.height
-    );
-    ensure!(
-        (1..=1000).contains(&settings.fps),
-        "the frame rate must be between 1 and 1000 (got {})",
-        settings.fps
-    );
     if settings.player_name.is_none() {
         settings.player_name = play.player_name.clone();
     }
@@ -453,8 +473,8 @@ fn render_video(
     let audio_options = AudioOptions {
         music,
         beatmap_dir: play.beatmap_dir.clone(),
-        music_volume: options.music_volume.clamp(0.0, 1.0),
-        hitsound_volume: options.hitsound_volume.clamp(0.0, 1.0),
+        music_volume: options.music_volume,
+        hitsound_volume: options.hitsound_volume,
         start_map_time: timeline.start,
         duration: timeline.duration_s(),
         output: audio_path.clone(),

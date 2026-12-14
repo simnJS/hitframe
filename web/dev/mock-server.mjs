@@ -53,6 +53,7 @@ process.on('exit', () => {
 
 let sampleMp4 = Buffer.alloc(0);
 const thumbCache = new Map();
+const skinPreviewCache = new Map();
 
 function generateSampleMedia() {
   const mp4Path = path.join(tmpDir, 'sample.mp4');
@@ -114,16 +115,204 @@ function getThumbnailBuffer(id, hue = 320) {
   }
 }
 
+function getSkinPreviewBuffer(skin) {
+  if (skinPreviewCache.has(skin.id)) return skinPreviewCache.get(skin.id);
+  const jpgPath = path.join(tmpDir, `skin-preview-${skin.id}.jpg`);
+  const palette = skin._preview || { bg: '#11101b', c1: '#ff569c', c2: '#56c2ff', cursor: '#ffffff', hue: 0 };
+  try {
+    // 640x360 stylized osu! playfield mock preview with hit circles, slider bar, and cursor glow
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f', 'lavfi',
+        '-i', `color=c=${palette.bg}:s=640x360:d=1`,
+        '-vf',
+        [
+          `geq=r='clip(18+55*exp(-((X-210)*(X-210)+(Y-155)*(Y-155))/9000)+40*exp(-((X-415)*(X-415)+(Y-205)*(Y-205))/11000)+65*exp(-((X-315)*(X-315)+(Y-120)*(Y-120))/2400),0,255)':g='clip(16+28*exp(-((X-210)*(X-210)+(Y-155)*(Y-155))/9000)+42*exp(-((X-415)*(X-415)+(Y-205)*(Y-205))/11000)+65*exp(-((X-315)*(X-315)+(Y-120)*(Y-120))/2400),0,255)':b='clip(30+48*exp(-((X-210)*(X-210)+(Y-155)*(Y-155))/9000)+78*exp(-((X-415)*(X-415)+(Y-205)*(Y-205))/11000)+75*exp(-((X-315)*(X-315)+(Y-120)*(Y-120))/2400),0,255)'`,
+          `hue=h=${palette.hue}:s=1.15`,
+          // Approach / hit circle frames + slider body mock + HUD bar mock
+          `drawbox=x=18:y=16:w=180:h=8:color=#ffffff@0.22:t=fill`,
+          `drawbox=x=18:y=16:w=126:h=8:color=${palette.c1}@0.85:t=fill`,
+          `drawbox=x=520:y=16:w=102:h=16:color=#ffffff@0.14:t=fill`,
+          `drawbox=x=166:y=111:w=88:h=88:color=${palette.c1}@0.92:t=5`,
+          `drawbox=x=154:y=99:w=112:h=112:color=${palette.c1}@0.38:t=2`,
+          `drawbox=x=371:y=161:w=88:h=88:color=${palette.c2}@0.92:t=5`,
+          `drawbox=x=254:y=168:w=118:h=24:color=${palette.c2}@0.35:t=fill`,
+          `drawbox=x=305:y=110:w=20:h=20:color=${palette.cursor}@0.95:t=fill`,
+          `drawbox=x=240:y=338:w=160:h=5:color=#56c2ff@0.6:t=fill`,
+          `drawbox=x=318:y=332:w=4:h=16:color=#ffffff@0.9:t=fill`,
+        ].join(','),
+        '-frames:v', '1',
+        '-q:v', '4',
+        jpgPath,
+      ],
+      { stdio: 'ignore', timeout: 8000 },
+    );
+    const buf = fs.readFileSync(jpgPath);
+    skinPreviewCache.set(skin.id, buf);
+    return buf;
+  } catch {
+    return Buffer.alloc(0);
+  }
+}
+
 generateSampleMedia();
 
 /* ───────────────────── Mock state & seed data ───────────────────── */
 
 const skins = [
-  { id: 'default', name: 'Default', author: 'osu-replay', preview_url: null },
-  { id: 'rafis-hddt', name: 'Rafis 2018 HDDT', author: 'Rafis', preview_url: null },
-  { id: 'whitecat-ck', name: 'WhiteCat 2.0 CK', author: 'cyperdark', preview_url: null },
-  { id: 'aristia-edit', name: 'Aristia (Clean Cursor)', author: 'Aristia', preview_url: null },
+  {
+    id: 'default',
+    name: 'Default',
+    author: 'osu-replay',
+    source: 'builtin',
+    preview_url: '/media/skins/default/preview.jpg',
+    popularity: null,
+    tags: ['clean'],
+    _preview: { bg: '#12111d', c1: '#ff569c', c2: '#56c2ff', cursor: '#ff9bc5', hue: 0 },
+  },
+  {
+    id: 'whitecat-2-1',
+    name: 'WhiteCat 2.1',
+    author: 'cyperdark',
+    source: 'catalog',
+    preview_url: '/media/skins/whitecat-2-1/preview.jpg',
+    popularity: 98962,
+    tags: ['popular', 'clean', 'dark'],
+    _preview: { bg: '#0c0d14', c1: '#ffffff', c2: '#56c2ff', cursor: '#ffde59', hue: 205 },
+  },
+  {
+    id: 'rafis-hddt',
+    name: 'Rafis 2018 HDDT',
+    author: 'Rafis',
+    source: 'catalog',
+    preview_url: '/media/skins/rafis-hddt/preview.jpg',
+    popularity: 84210,
+    tags: ['popular', 'clean', 'dt'],
+    _preview: { bg: '#111019', c1: '#ff6e9c', c2: '#ffe169', cursor: '#ffe169', hue: 340 },
+  },
+  {
+    id: 'aristia-edit',
+    name: 'Aristia (Edit)',
+    author: 'Aristia',
+    source: 'catalog',
+    preview_url: '/media/skins/aristia-edit/preview.jpg',
+    popularity: 76450,
+    tags: ['popular', 'clean', 'minimal'],
+    _preview: { bg: '#10121a', c1: '#70e1f5', c2: '#ffd194', cursor: '#ffffff', hue: 175 },
+  },
+  {
+    id: 'mrekk-2023',
+    name: 'mrekk 3.0',
+    author: 'mrekk',
+    source: 'catalog',
+    preview_url: '/media/skins/mrekk-2023/preview.jpg',
+    popularity: 71800,
+    tags: ['popular', 'dt', 'dark'],
+    _preview: { bg: '#0d0b16', c1: '#b87cff', c2: '#5ce1e6', cursor: '#ff66aa', hue: 265 },
+  },
+  {
+    id: 'yugen',
+    name: 'YUGEN',
+    author: 'Garin',
+    source: 'catalog',
+    preview_url: '/media/skins/yugen/preview.jpg',
+    popularity: 68120,
+    tags: ['popular', 'clean', 'minimal'],
+    _preview: { bg: '#11141c', c1: '#f4f4f9', c2: '#89d4ff', cursor: '#ffffff', hue: 190 },
+  },
+  {
+    id: 'flyingtuna-selyu',
+    name: 'FlyingTuna Selyu',
+    author: 'FlyingTuna',
+    source: 'catalog',
+    preview_url: '/media/skins/flyingtuna-selyu/preview.jpg',
+    popularity: 62340,
+    tags: ['popular', 'anime', 'dt'],
+    _preview: { bg: '#170f1d', c1: '#ff5f9e', c2: '#ff9a76', cursor: '#ff569c', hue: 325 },
+  },
+  {
+    id: 'cookiezi-2017',
+    name: 'Cookiezi 2017 (Seoul v9)',
+    author: 'shigetora',
+    source: 'catalog',
+    preview_url: '/media/skins/cookiezi-2017/preview.jpg',
+    popularity: 59800,
+    tags: ['popular', 'anime'],
+    _preview: { bg: '#131221', c1: '#7bdff2', c2: '#f2b5d4', cursor: '#7bdff2', hue: 150 },
+  },
+  {
+    id: 'btmc-freedom-dive',
+    name: 'BTMC Freedom Dive',
+    author: 'BTMC',
+    source: 'catalog',
+    preview_url: '/media/skins/btmc-freedom-dive/preview.jpg',
+    popularity: 51400,
+    tags: ['dark', 'anime'],
+    _preview: { bg: '#0c111d', c1: '#4fc3f7', c2: '#ff5252', cursor: '#4fc3f7', hue: 215 },
+  },
+  {
+    id: 'vaxei-2019',
+    name: 'Vaxei 2019',
+    author: 'Vaxei',
+    source: 'catalog',
+    preview_url: '/media/skins/vaxei-2019/preview.jpg',
+    popularity: 47200,
+    tags: ['clean', 'minimal'],
+    _preview: { bg: '#111116', c1: '#ffca3a', c2: '#8ac926', cursor: '#ffca3a', hue: 55 },
+  },
+  {
+    id: 'mathi-1-0',
+    name: 'Mathi 1.0',
+    author: 'Mathi',
+    source: 'catalog',
+    preview_url: '/media/skins/mathi-1-0/preview.jpg',
+    popularity: 41950,
+    tags: ['dt', 'anime'],
+    _preview: { bg: '#160e19', c1: '#ff75c3', c2: '#ffa647', cursor: '#ff75c3', hue: 300 },
+  },
+  {
+    id: 'boop-dark',
+    name: 'Boop Dark Minimal',
+    author: 'Kablaze',
+    source: 'catalog',
+    preview_url: '/media/skins/boop-dark/preview.jpg',
+    popularity: 36800,
+    tags: ['dark', 'clean', 'minimal'],
+    _preview: { bg: '#09090f', c1: '#64dfdf', c2: '#7400b8', cursor: '#64dfdf', hue: 165 },
+  },
+  {
+    id: 'azerite-2018',
+    name: 'Azerite 2018 (No Preview Demo)',
+    author: 'Azerite',
+    source: 'catalog',
+    preview_url: null,
+    popularity: 29400,
+    tags: ['dt', 'dark'],
+  },
 ];
+
+function publicSkin(skin) {
+  return {
+    id: skin.id,
+    name: skin.name,
+    author: skin.author,
+    source: skin.source,
+    preview_url: skin.preview_url,
+    popularity: skin.popularity,
+    tags: skin.tags,
+  };
+}
+
+function orderedSkins() {
+  const builtins = skins.filter((s) => s.source === 'builtin');
+  const catalog = skins
+    .filter((s) => s.source === 'catalog')
+    .sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  const uploads = skins.filter((s) => s.source === 'upload').reverse();
+  return [...builtins, ...catalog, ...uploads].map(publicSkin);
+}
 
 const nowUnix = Math.floor(Date.now() / 1000);
 
@@ -843,6 +1032,26 @@ const server = http.createServer(async (req, res) => {
   // Media endpoints
   if (method === 'GET' && pathname.startsWith('/media/')) {
     const file = pathname.slice('/media/'.length);
+
+    const skinPreviewMatch = file.match(/^skins\/([^/]+)\/preview\.jpg$/);
+    if (skinPreviewMatch) {
+      const skinId = decodeURIComponent(skinPreviewMatch[1]);
+      const skin = skins.find((s) => s.id === skinId);
+      if (!skin || !skin.preview_url) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      const buf = getSkinPreviewBuffer(skin);
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': buf.length,
+        'Cache-Control': 'public, max-age=300',
+      });
+      res.end(buf);
+      return;
+    }
+
     if (file.endsWith('.mp4')) {
       const total = sampleMp4.length;
       const range = req.headers.range;
@@ -916,7 +1125,7 @@ const server = http.createServer(async (req, res) => {
 
   // API: GET /api/skins
   if (method === 'GET' && pathname === '/api/skins') {
-    sendJson(res, 200, { skins });
+    sendJson(res, 200, { skins: orderedSkins() });
     return;
   }
 
@@ -934,10 +1143,19 @@ const server = http.createServer(async (req, res) => {
       const id = 'skin-' + crypto.createHash('sha1').update(cleanName).digest('hex').slice(0, 8);
       let existing = skins.find((s) => s.id === id);
       if (!existing) {
-        existing = { id, name: cleanName, author: 'Custom upload', preview_url: null };
+        existing = {
+          id,
+          name: cleanName,
+          author: 'Custom upload',
+          source: 'upload',
+          preview_url: null,
+          popularity: null,
+          tags: [],
+        };
         skins.push(existing);
       }
-      sendJson(res, 201, existing);
+      console.log(`[POST /api/skins] uploaded id=${existing.id} name="${existing.name}"`);
+      sendJson(res, 201, publicSkin(existing));
     } catch (err) {
       if (err.message === 'too_large') {
         sendError(res, 413, 'too_large', 'Skin archive exceeds maximum size');
@@ -986,6 +1204,8 @@ const server = http.createServer(async (req, res) => {
           return;
         }
       }
+
+      console.log(`[POST /api/renders] skin_id=${skinId} options=${JSON.stringify(options)}`);
 
       const marker = `${replayFile?.filename || ''} ${replayUrl}`.toLowerCase();
       if (marker.includes('invalid')) {

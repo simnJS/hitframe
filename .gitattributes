@@ -1,0 +1,5 @@
+# .osu files are matched by MD5: keep their bytes (CRLF) untouched
+*.osu -text
+*.osr binary
+*.osz binary
+*.osk binary

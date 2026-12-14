@@ -12,6 +12,10 @@ use self::common::*;
 
 mod common;
 
+include!("data/ext_refs.rs");
+include!("data/ext_acc_refs.rs");
+include!("data/ext_classic_refs.rs");
+
 macro_rules! test_cases {
     ( $mode:ident: $path:ident {
         $( $( $mods:ident )+ => {
@@ -26,38 +30,6 @@ macro_rules! test_cases {
             let actual = calc.mods(mods).calculate().unwrap();
             run(&actual, &expected, mods);
         )*
-    };
-    ( @Osu {
-        $map:ident,
-        pp: $pp:expr,
-        pp_acc: $pp_acc:expr,
-        pp_aim: $pp_aim:expr,
-        pp_flashlight: $pp_flashlight:expr,
-        pp_speed: $pp_speed:expr,
-        effective_miss_count: $effective_miss_count:expr,
-        speed_deviation: $speed_deviation:expr,
-        combo_based_estimated_miss_count: $combo_based_estimated_miss_count:expr,
-        score_based_estimated_miss_count: $score_based_estimated_miss_count:expr,
-        aim_estimated_slider_breaks: $aim_estimated_slider_breaks:expr,
-        speed_estimated_slider_breaks: $speed_estimated_slider_breaks:expr,
-    }) => {
-        (
-            OsuPerformance::from(&$map).lazer(true),
-            OsuPerformanceAttributes {
-                pp: $pp,
-                pp_acc: $pp_acc,
-                pp_aim: $pp_aim,
-                pp_flashlight: $pp_flashlight,
-                pp_speed: $pp_speed,
-                effective_miss_count: $effective_miss_count,
-                speed_deviation: $speed_deviation,
-                combo_based_estimated_miss_count: $combo_based_estimated_miss_count,
-                score_based_estimated_miss_count: $score_based_estimated_miss_count,
-                aim_estimated_slider_breaks: $aim_estimated_slider_breaks,
-                speed_estimated_slider_breaks: $speed_estimated_slider_breaks,
-                ..Default::default()
-            },
-        )
     };
     ( @Taiko {
         $map: ident,
@@ -102,106 +74,6 @@ macro_rules! test_cases {
                 ..Default::default()
             },
         )
-    };
-}
-
-#[test]
-fn basic_osu() {
-    #[cfg(target_os = "windows")]
-    test_cases! {
-        Osu: OSU {
-            NM => {
-                pp: 287.9051448920619,
-                pp_acc: 98.99847982709288,
-                pp_aim: 113.66811014707582,
-                pp_flashlight: 0.0,
-                pp_speed: 65.7316947411581,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(11.559405011202584),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            HD => {
-                pp: 315.8674097332546,
-                pp_acc: 106.91835821326032,
-                pp_aim: 125.5489356876975,
-                pp_flashlight: 0.0,
-                pp_speed: 72.9912208672784,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(11.559405011202584),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            EZ HD => {
-                pp: 200.88128466771315,
-                pp_acc: 17.33989029835826,
-                pp_aim: 109.17177789930311,
-                pp_flashlight: 0.0,
-                pp_speed: 64.55964097206972,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(22.768253044002595),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            HR => {
-                pp: 422.8822464661912,
-                pp_acc: 161.55575439788055,
-                pp_aim: 167.50210608714042,
-                pp_flashlight: 0.0,
-                pp_speed: 78.89335639563441,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(8.598712200750178),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            DT => {
-                pp: 784.2400469306212,
-                pp_acc: 183.66566616694254,
-                pp_aim: 348.7917741691343,
-                pp_flashlight: 0.0,
-                pp_speed: 224.8868678368528,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(7.6754769185728815),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            FL => {
-                pp: 415.9768919360004,
-                pp_acc: 100.97844942363474,
-                pp_aim: 113.66811014707582,
-                pp_flashlight: 132.3188848707867,
-                pp_speed: 65.7316947411581,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(11.559405011202584),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-            HD FL => {
-                pp: 483.7752666636294,
-                pp_acc: 109.05672537752552,
-                pp_aim: 125.5489356876975,
-                pp_flashlight: 171.65397211175005,
-                pp_speed: 72.9912208672784,
-                effective_miss_count: 0.0,
-                speed_deviation: Some(11.559405011202584),
-                combo_based_estimated_miss_count: 0.0,
-                score_based_estimated_miss_count: None,
-                aim_estimated_slider_breaks: 0.0,
-                speed_estimated_slider_breaks: 0.0,
-            };
-        }
     };
 }
 
@@ -326,49 +198,6 @@ where
     }
 }
 
-impl AssertEq for OsuPerformanceAttributes {
-    fn assert_eq(&self, expected: &Self) {
-        let Self {
-            difficulty: _,
-            pp,
-            pp_acc,
-            pp_aim,
-            pp_flashlight,
-            pp_speed,
-            effective_miss_count,
-            speed_deviation,
-            combo_based_estimated_miss_count,
-            score_based_estimated_miss_count,
-            aim_estimated_slider_breaks,
-            speed_estimated_slider_breaks,
-        } = self;
-
-        assert_eq_float(*pp, expected.pp);
-        assert_eq_float(*pp_acc, expected.pp_acc);
-        assert_eq_float(*pp_aim, expected.pp_aim);
-        assert_eq_float(*pp_flashlight, expected.pp_flashlight);
-        assert_eq_float(*pp_speed, expected.pp_speed);
-        assert_eq_float(*effective_miss_count, expected.effective_miss_count);
-        assert_eq_option(*speed_deviation, expected.speed_deviation);
-        assert_eq_float(
-            *combo_based_estimated_miss_count,
-            expected.combo_based_estimated_miss_count,
-        );
-        assert_eq_option(
-            *score_based_estimated_miss_count,
-            expected.score_based_estimated_miss_count,
-        );
-        assert_eq_float(
-            *aim_estimated_slider_breaks,
-            expected.aim_estimated_slider_breaks,
-        );
-        assert_eq_float(
-            *speed_estimated_slider_breaks,
-            expected.speed_estimated_slider_breaks,
-        );
-    }
-}
-
 impl AssertEq for TaikoPerformanceAttributes {
     fn assert_eq(&self, expected: &Self) {
         let Self {
@@ -404,5 +233,137 @@ impl AssertEq for ManiaPerformanceAttributes {
 
         assert_eq_float(*pp_difficulty, expected.pp_difficulty);
         assert_eq_float(*pp, expected.pp);
+    }
+}
+
+/// Bit-exact performance-attribute parity (lazer, full-combo SS, 0 misses,
+/// 100% acc) x 7 mod combos, against C# refs (see `data/ext_refs.rs`).
+#[test]
+fn ext_osu() {
+    for ext in EXT_REFS {
+        let map = Beatmap::from_path(ext.path).unwrap();
+        let attrs = OsuPerformance::from(&map)
+            .lazer(true)
+            .mods(ext.mods)
+            .calculate()
+            .unwrap();
+        for (fname, val) in ext.performance {
+            let cv: Option<f64> = val.map(|s| s.parse().unwrap());
+            let rv = perf_opt_val(&attrs, fname);
+            match (rv, cv) {
+                (None, None) => {}
+                (Some(a), Some(b)) => assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{}/{}: rs={a} cs={b}",
+                    ext.path,
+                    fname
+                ),
+                _ => panic!("{}/{}: rs={rv:?} cs={cv:?}", ext.path, fname),
+            }
+        }
+    }
+}
+
+/// Bit-exact performance-attribute parity for non-full-combo lazer plays
+/// (o/m/miss > 0, combo < max combo, accuracy < 100%) across the same maps x
+/// 7 mod combos as `ext_osu`. Each case pins the exact hit-result counts; both
+/// sides derive the accuracy from them, so the miss/combo/acc-dependent paths
+/// (`effective_miss_count`, `combo_based_estimated_miss_count`, the aim/speed
+/// miss penalties, `speed_deviation`, the accuracy pp-component and the
+/// flashlight combo scaling) all run and are compared bit-exactly.
+#[test]
+fn ext_acc_osu() {
+    for ext in EXT_ACC_REFS {
+        let map = Beatmap::from_path(ext.path).unwrap();
+        let attrs = OsuPerformance::from(&map)
+            .lazer(true)
+            .mods(ext.mods)
+            .n300(ext.n300)
+            .n100(ext.n100)
+            .n50(ext.n50)
+            .misses(ext.misses)
+            .large_tick_hits(ext.large_tick_hits)
+            .slider_end_hits(ext.slider_end_hits)
+            .combo(ext.combo)
+            .calculate()
+            .unwrap();
+        for (fname, val) in ext.performance {
+            let cv: Option<f64> = val.map(|s| s.parse().unwrap());
+            let rv = perf_opt_val(&attrs, fname);
+            match (rv, cv) {
+                (None, None) => {}
+                (Some(a), Some(b)) => assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{}/{}: rs={a} cs={b}",
+                    ext.path,
+                    fname
+                ),
+                _ => panic!("{}/{}: rs={rv:?} cs={cv:?}", ext.path, fname),
+            }
+        }
+    }
+}
+
+/// Bit-exact performance-attribute parity for classic (stable) plays with
+/// misses and judgement mistakes, with a legacy total score (score-based miss
+/// count) and without one (combo-based), across the same 7 mod combos. These
+/// run the classic-only paths: `OsuLegacyScoreMissCalculator`, the slider
+/// break estimates and their use in the aim, speed and reading miss
+/// penalties.
+#[test]
+fn ext_classic_osu() {
+    for ext in EXT_CLASSIC_REFS {
+        let map = Beatmap::from_path(ext.path).unwrap();
+        let attrs = OsuPerformance::from(&map)
+            .lazer(false)
+            .mods(ext.mods)
+            .n300(ext.n300)
+            .n100(ext.n100)
+            .n50(ext.n50)
+            .misses(ext.misses)
+            .combo(ext.combo)
+            .legacy_total_score(ext.legacy_total_score)
+            .calculate()
+            .unwrap();
+        for (fname, val) in ext.performance {
+            let cv: Option<f64> = val.map(|s| s.parse().unwrap());
+            let rv = perf_opt_val(&attrs, fname);
+            match (rv, cv) {
+                (None, None) => {}
+                (Some(a), Some(b)) => assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{} mods {} legacy score {}/{}: rs={a} cs={b}",
+                    ext.path,
+                    ext.mods,
+                    ext.legacy_total_score,
+                    fname
+                ),
+                _ => panic!("{}/{}: rs={rv:?} cs={cv:?}", ext.path, fname),
+            }
+        }
+    }
+}
+
+/// Map a C# JSON performance key to the Rust `OsuPerformanceAttributes` value,
+/// wrapped in `Option` so `None` refs (e.g. `score_based_estimated_miss_count`)
+/// can be compared uniformly.
+fn perf_opt_val(attrs: &OsuPerformanceAttributes, fname: &str) -> Option<f64> {
+    match fname {
+        "pp" => Some(attrs.pp),
+        "accuracy" => Some(attrs.pp_acc),
+        "aim" => Some(attrs.pp_aim),
+        "flashlight" => Some(attrs.pp_flashlight),
+        "speed" => Some(attrs.pp_speed),
+        "reading" => Some(attrs.pp_reading),
+        "effective_miss_count" => Some(attrs.effective_miss_count),
+        "speed_deviation" => attrs.speed_deviation,
+        "combo_based_estimated_miss_count" => Some(attrs.combo_based_estimated_miss_count),
+        "score_based_estimated_miss_count" => attrs.score_based_estimated_miss_count,
+        "aim_estimated_slider_breaks" => Some(attrs.aim_estimated_slider_breaks),
+        "speed_estimated_slider_breaks" => Some(attrs.speed_estimated_slider_breaks),
+        _ => panic!("unknown performance field {fname}"),
     }
 }

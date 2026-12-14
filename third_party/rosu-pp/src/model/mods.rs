@@ -245,26 +245,43 @@ impl GameMods {
             .map(|seed| seed as i32)
     }
 
+    /// `OsuModMagnetised.AttractionStrength`: a `BindableFloat` with default
+    /// 0.5, so the value is applied even when unset and goes through `f32`.
     pub(crate) fn attraction_strength(&self) -> Option<f64> {
-        let Self::Lazer(mods) = self else { return None };
-
-        mods.iter()
-            .find_map(|m| match m {
-                GameMod::MagnetisedOsu(mg) => Some(mg.attraction_strength),
+        let strength = match self {
+            Self::Lazer(mods) => mods.iter().find_map(|m| match m {
+                GameMod::MagnetisedOsu(mg) => Some(mg.attraction_strength.unwrap_or(0.5)),
                 _ => None,
-            })
-            .flatten()
+            })?,
+            Self::Intermode(mods) => mods.contains(GameModIntermode::Magnetised).then_some(0.5)?,
+            Self::Legacy(_) => return None,
+        };
+
+        Some(Self::through_f32(strength))
     }
 
+    /// `OsuModDeflate.StartScale`: a `BindableFloat` with default 2, so the
+    /// value is applied even when unset and goes through `f32`.
     pub(crate) fn deflate_start_scale(&self) -> Option<f64> {
-        let Self::Lazer(mods) = self else { return None };
-
-        mods.iter()
-            .find_map(|m| match m {
-                GameMod::DeflateOsu(df) => Some(df.start_scale),
+        let scale = match self {
+            Self::Lazer(mods) => mods.iter().find_map(|m| match m {
+                GameMod::DeflateOsu(df) => Some(df.start_scale.unwrap_or(2.0)),
                 _ => None,
-            })
-            .flatten()
+            })?,
+            Self::Intermode(mods) => mods.contains(GameModIntermode::Deflate).then_some(2.0)?,
+            Self::Legacy(_) => return None,
+        };
+
+        Some(Self::through_f32(scale))
+    }
+
+    /// A C# `float` setting read as `double`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "C# stores the setting as `float`"
+    )]
+    fn through_f32(value: f64) -> f64 {
+        f64::from(value as f32)
     }
 
     pub(crate) fn hd_only_fade_approach_circles(&self) -> Option<bool> {
@@ -276,6 +293,16 @@ impl GameMods {
                 _ => None,
             })
             .flatten()
+    }
+
+    /// Whether Hidden is active and configured to fade the whole object
+    /// (not just the approach circle).
+    ///
+    /// `OnlyFadeApproachCircles` is a lazer-only setting that defaults to
+    /// `false`, so legacy/intermode mods (which cannot carry that setting)
+    /// are treated the same as an explicit `false`.
+    pub(crate) fn hd_full_fade(&self) -> bool {
+        self.hd() && self.hd_only_fade_approach_circles() != Some(true)
     }
 }
 

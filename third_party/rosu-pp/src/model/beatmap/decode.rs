@@ -606,10 +606,18 @@ impl DecodeBeatmap for Beatmap {
             return Err(ParseBeatmapError::InvalidHitObjectLine);
         };
 
-        let pos = Pos {
+        let mut pos = Pos {
             x: x.parse_with_limits(MAX_COORDINATE_VALUE as f32)? as i32 as f32,
             y: y.parse_with_limits(MAX_COORDINATE_VALUE as f32)? as i32 as f32,
         };
+
+        // osu! (#38844) and stable clamp object positions to [0, 512];
+        // clamping after the truncation above gives the same values. Only
+        // applied to osu!standard maps: other modes are left as they were.
+        if state.mode == GameMode::Osu {
+            pos.x = f32::clamp(pos.x, 0.0, 512.0);
+            pos.y = f32::clamp(pos.y, 0.0, 512.0);
+        }
 
         let start_time = f64::parse(start_time)?;
         let hit_object_type: HitObjectType = kind.parse()?;

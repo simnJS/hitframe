@@ -19,7 +19,9 @@
     `yoru-no-kodomo-…` = `legit/legit-2.osr`,
     `owari-to-hajimari-…` = `legit/legit-8.osr` from
     [circleguard/circlecore](https://github.com/circleguard/circlecore)
-    (repository licensed **AGPL-3.0**);
+    (repository licensed **AGPL-3.0**) — **not committed**: run
+    `./scripts/fetch-testdata.sh` to download them (md5-checked); their tests
+    skip while they are absent;
   - `mythologias-end-…` = `tests/resources/replay2.osr` from
     [kszlim/osu-replay-parser](https://github.com/kszlim/osu-replay-parser)
     (repository licensed MIT).

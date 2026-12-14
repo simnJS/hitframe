@@ -580,12 +580,14 @@ fn render_video(
         for (i, s) in chunk_s.into_iter().enumerate() {
             timings.push((format!("chunk {i} (render + encode)"), s));
         }
-        drop(renderers);
+        // The GPU resources are released while the chunks are joined.
+        let release = thread::spawn(move || drop(renderers));
         progress.stage(Stage::Finalizing);
         if let Some(join) = join {
             join.finish().context("joining the video chunks")?;
             lap("join + audio mux", &mut timings);
         }
+        let _ = release.join();
         Ok(())
     })();
     if let Err(error) = result {

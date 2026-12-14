@@ -1,0 +1,25 @@
+[package]
+name = "zero-copy-nvenc"
+description = "Research: wgpu (Vulkan) frames handed to NVENC without leaving GPU memory, vs readback + ffmpeg pipe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone research workspace: kept out of the main osu-replay workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+libc = "0.2"
+# Same wgpu as crates/render; ash must be the version wgpu-hal 31 uses.
+wgpu = "31"
+ash = "0.38"
+# NVENC bindings (pre-generated nvEncodeAPI.h 12.1, links libnvidia-encode).
+nvidia-video-codec-sdk = "0.4"
+# CUDA driver API, loaded at run time (no CUDA toolkit needed to build).
+cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12080"] }
+
+[profile.release]
+debug = 1

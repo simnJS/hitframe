@@ -80,15 +80,6 @@ export function allHud(value) {
   return hud;
 }
 
-const AUDIO_TOGGLES = {
-  use_beatmap_hitsounds: 'options.beatmapHitsounds',
-  combo_break_sound: 'options.comboBreakSound',
-  slider_slide_sounds: 'options.sliderSlideSounds',
-  spinner_sounds: 'options.spinnerSounds',
-  nightcore_beats: 'options.nightcoreBeats',
-  keep_pitch_on_rate_change: 'options.keepPitch',
-};
-
 export function defaultOptions() {
   return {
     render: {
@@ -134,23 +125,13 @@ export function defaultOptions() {
     hardware_encoding: true,
     music_volume: 0.6,
     hitsound_volume: 0.6,
-    audio: {
-      master_volume: 1.0,
-      use_beatmap_hitsounds: true,
-      combo_break_sound: true,
-      slider_slide_sounds: false,
-      spinner_sounds: true,
-      nightcore_beats: true,
-      keep_pitch_on_rate_change: true,
-      audio_offset_ms: 0,
-    },
     skip_intro: true,
   };
 }
 
 /**
  * Curated presets that set visual/gameplay/HUD/effects values while leaving
- * the user's video resolution/fps/codec/quality and audio settings intact.
+ * the user's video resolution/fps/codec/quality and audio volumes intact.
  */
 export const SETTINGS_PRESETS = [
   {
@@ -240,15 +221,6 @@ export function normalizeOptions(raw) {
   const def = defaultOptions();
   if (!raw || typeof raw !== 'object') return def;
 
-  const audioRaw = raw.audio && typeof raw.audio === 'object' ? raw.audio : {};
-  const audio = {
-    master_volume: clamp(audioRaw.master_volume, 0, 1, def.audio.master_volume),
-    audio_offset_ms: Math.round(clamp(audioRaw.audio_offset_ms, -200, 200, def.audio.audio_offset_ms)),
-  };
-  for (const key of Object.keys(AUDIO_TOGGLES)) {
-    audio[key] = boolOr(audioRaw[key], def.audio[key]);
-  }
-
   const r = raw.render && typeof raw.render === 'object' ? raw.render : {};
   const preset = RESOLUTION_PRESETS.find((p) => p.width === r.width && p.height === r.height)
     || RESOLUTION_PRESETS[1];
@@ -304,7 +276,6 @@ export function normalizeOptions(raw) {
     hardware_encoding: boolOr(raw.hardware_encoding, def.hardware_encoding),
     music_volume: clamp(raw.music_volume, 0, 1, def.music_volume),
     hitsound_volume: clamp(raw.hitsound_volume, 0, 1, def.hitsound_volume),
-    audio,
     skip_intro: boolOr(raw.skip_intro, def.skip_intro),
   };
 }
@@ -334,13 +305,8 @@ export function applyPreset(currentOptions, presetId) {
     hardware_encoding: cur.hardware_encoding,
     music_volume: cur.music_volume,
     hitsound_volume: cur.hitsound_volume,
-    audio: cur.audio,
     skip_intro: preset.skip_intro ?? base.skip_intro,
   });
-}
-
-export function formatAudioOffset(ms) {
-  return `${ms > 0 ? '+' : ''}${ms}`;
 }
 
 function near(a, b) {
@@ -501,17 +467,6 @@ export function summarizeChanges(options, t) {
   }
 
   // Audio
-  if (!near(cur.audio.master_volume, def.audio.master_volume)) {
-    push('audio', t('summary.masterVol', { pct: Math.round(cur.audio.master_volume * 100) }));
-  }
-  if (cur.audio.audio_offset_ms !== def.audio.audio_offset_ms) {
-    push('audio', t('summary.audioOffset', { ms: formatAudioOffset(cur.audio.audio_offset_ms) }));
-  }
-  for (const [key, label] of Object.entries(AUDIO_TOGGLES)) {
-    if (cur.audio[key] !== def.audio[key]) {
-      push('audio', t(cur.audio[key] ? 'summary.audioOn' : 'summary.audioOff', { label: t(label) }));
-    }
-  }
   if (!near(cur.music_volume, def.music_volume)) {
     push('audio', t('summary.musicVol', { pct: Math.round(cur.music_volume * 100) }));
   }

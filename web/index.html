@@ -234,14 +234,14 @@
               </div>
             </details>
 
-            <!-- 2. Audio -->
+            <!-- 2. Audio (extensible section for upcoming audio options) -->
             <details class="settings-section" data-section="audio" open>
               <summary class="settings-section-head">
                 <span class="settings-section-title-wrap">
                   <span class="settings-section-title" data-i18n="settings.section.audio">Audio</span>
                   <span id="section-badge-audio" class="section-mod-badge" hidden></span>
                 </span>
-                <span class="settings-section-sub" data-i18n="settings.section.audioSub">Mix levels, gameplay sounds, and audio timing.</span>
+                <span class="settings-section-sub" data-i18n="settings.section.audioSub">Music and gameplay hitsound levels.</span>
               </summary>
 
               <div class="settings-section-body" id="audio-settings-body">
@@ -263,72 +263,6 @@
                     <input id="opt-hitsound-vol" class="range-input" type="range" min="0" max="100" step="5" value="60">
                     <p class="opt-help" data-i18n="options.hitsoundVolumeHelp"></p>
                   </div>
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-master-vol" data-i18n="options.masterVolume">Master volume</label>
-                      <output id="val-master-vol" class="slider-value mono" for="opt-master-vol">100%</output>
-                    </div>
-                    <input id="opt-master-vol" class="range-input" type="range" min="0" max="100" step="1" value="100">
-                  </div>
-
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-audio-offset" data-i18n="options.audioOffset">Audio offset</label>
-                      <output id="val-audio-offset" class="slider-value mono" for="opt-audio-offset">0 ms</output>
-                    </div>
-                    <input id="opt-audio-offset" class="range-input" type="range" min="-200" max="200" step="1" value="0">
-                    <p class="opt-help" data-i18n="options.audioOffsetHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-beatmap-hitsounds" data-audio-option="use_beatmap_hitsounds" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.beatmapHitsounds">Beatmap hitsounds</span>
-                      <span class="opt-help" data-i18n="options.beatmapHitsoundsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-combo-break-sound" data-audio-option="combo_break_sound" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.comboBreakSound">Combo break sound</span>
-                      <span class="opt-help" data-i18n="options.comboBreakSoundHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-slider-slide-sounds" data-audio-option="slider_slide_sounds" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.sliderSlideSounds">Slider slide sounds</span>
-                      <span class="opt-help" data-i18n="options.sliderSlideSoundsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-spinner-sounds" data-audio-option="spinner_sounds" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.spinnerSounds">Spinner sounds</span>
-                      <span class="opt-help" data-i18n="options.spinnerSoundsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-nightcore-beats" data-audio-option="nightcore_beats" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.nightcoreBeats">Nightcore beats</span>
-                      <span class="opt-help" data-i18n="options.nightcoreBeatsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-keep-pitch" data-audio-option="keep_pitch_on_rate_change" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.keepPitch">Keep music pitch</span>
-                      <span class="opt-help" data-i18n="options.keepPitchHelp"></span>
-                    </span>
-                  </label>
                 </div>
               </div>
             </details>

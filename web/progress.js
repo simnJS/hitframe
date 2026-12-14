@@ -4,6 +4,7 @@
  */
 
 import { subscribeRender } from '/static/api.js';
+import { createLivePlayer } from '/static/live-player.js';
 import { t, formatApiError } from '/static/i18n.js';
 import {
   clearChildren,
@@ -57,7 +58,9 @@ function formatStageLabel(data) {
 
 /**
  * Mounts a live progress card into `container` and subscribes to `renderId`.
- * Returns `{ update(data), destroy() }`.
+ * With `player`, a live player above the card plays the video while it
+ * renders (see live-player.js).
+ * Returns `{ update(data), destroy(), player, takePlayer() }`.
  */
 export function mountProgressCard(
   container,
@@ -65,6 +68,7 @@ export function mountProgressCard(
     renderId,
     initialData = null,
     showShareLink = false,
+    player: withPlayer = false,
     onDone = null,
     onFailed = null,
     onReset = null,
@@ -72,6 +76,9 @@ export function mountProgressCard(
   },
 ) {
   clearChildren(container);
+
+  let player = withPlayer ? createLivePlayer() : null;
+  if (player) container.appendChild(player.element);
 
   const liveDot = el('span', { class: 'live-dot', 'aria-hidden': 'true' });
   const modeText = el('span', null, t('progress.live'));
@@ -141,6 +148,13 @@ export function mountProgressCard(
     ? el('button', { type: 'button', class: 'btn btn-ghost', hidden: true, onClick: () => onReset() }, t('progress.renderAnother'))
     : el('a', { class: 'btn btn-secondary', href: '/', hidden: true }, t('progress.renderAnother'));
 
+  const downloadBtn = el(
+    'a',
+    { class: 'btn btn-primary', href: `/media/${encodeURIComponent(renderId)}.mp4`, download: `${renderId}.mp4`, hidden: true },
+    t('progress.downloadVideo'),
+  );
+
+  actions.appendChild(downloadBtn);
   if (shareBtn) actions.appendChild(shareBtn);
   actions.appendChild(resetBtn);
 
@@ -169,6 +183,7 @@ export function mountProgressCard(
 
   const update = (data) => {
     if (!data) return;
+    player?.update(data);
     const status = data.status || 'queued';
     const pct = typeof data.progress === 'number' && Number.isFinite(data.progress)
       ? Math.max(0, Math.min(100, Math.round(data.progress * 100)))
@@ -237,7 +252,14 @@ export function mountProgressCard(
     if (status === 'done') {
       liveBadge.hidden = true;
       errorBox.hidden = true;
-      if (showShareLink) {
+      if (player?.hasStarted()) {
+        // The viewer is watching here: stay, and offer the download.
+        if (data.video_url) downloadBtn.href = data.video_url;
+        downloadBtn.hidden = false;
+        resetBtn.hidden = false;
+        noteBox.textContent = t('progress.watchingDone');
+        noteBox.hidden = false;
+      } else if (showShareLink) {
         noteBox.textContent = t('progress.redirecting');
         noteBox.hidden = false;
       }
@@ -284,10 +306,24 @@ export function mountProgressCard(
 
   return {
     update,
+    get player() {
+      return player;
+    },
+    /** Hand the live player over to the caller (it keeps playing; destroy() leaves it alone). */
+    takePlayer() {
+      const taken = player;
+      player = null;
+      return taken;
+    },
     destroy() {
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;
+      }
+      if (player) {
+        player.destroy();
+        player.element.remove();
+        player = null;
       }
     },
   };

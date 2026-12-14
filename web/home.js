@@ -4,7 +4,8 @@
  * - Skin library picker + custom .osk upload
  * - Render options with localStorage persistence & collapsed advanced panel
  * - `beatmap_not_found` -> .osz upload and resubmit flow
- * - Live render progress card -> redirects to `/v/{id}` when done
+ * - Live render progress card with the video playing while it renders
+ *   (progressive playback) -> redirects to `/v/{id}` when done, unless watching
  * - Recent finished renders grid with pagination
  */
 
@@ -677,7 +678,10 @@ function showLiveProgress(renderId, shareUrl) {
   state.activeProgress = mountProgressCard(progressHost, {
     renderId,
     showShareLink: true,
+    player: true,
     onDone: (data) => {
+      // Watching the render as it plays: stay here, the player switches to the MP4.
+      if (state.activeProgress?.player?.hasStarted()) return;
       const target = data.share_url || shareUrl || `/v/${encodeURIComponent(renderId)}`;
       setTimeout(() => {
         window.location.assign(target);

@@ -12,10 +12,26 @@ anyhow.workspace = true
 serde.workspace = true
 glam.workspace = true
 image.workspace = true
-wgpu = "31"
 bytemuck = { version = "1", features = ["derive"] }
-pollster = "1"
 fontdue = "0.9"
+
+[features]
+# Browser backends, wasm32 only (no effect on native builds, which always
+# have wgpu's native backends). See README.md for the wasm32 build commands.
+# WebGPU (`navigator.gpu`): small, no shader compiler in the .wasm.
+webgpu = ["wgpu/webgpu", "dep:web-sys"]
+# WebGL2 fallback (wgpu-core + naga's GLSL output in the .wasm, ~+0.5 MiB Brotli).
+webgl = ["wgpu/webgl", "dep:web-sys"]
+
+# Native: Vulkan / Metal / DX12 / GL, blocking device setup.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "31"
+pollster = "1"
+
+# wasm32: no native backend; `webgpu` / `webgl` pick the browser ones.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "OffscreenCanvas"], optional = true }
 
 [dev-dependencies]
 glam.workspace = true

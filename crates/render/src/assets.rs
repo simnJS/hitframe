@@ -88,6 +88,7 @@ impl CursorIni {
 /// order: XH, X, SH, S, A, B, C, D.
 pub const GRADE_ELEMENTS: [&str; 8] = ["xh", "x", "sh", "s", "a", "b", "c", "d"];
 
+#[derive(Clone)]
 pub struct Assets {
     pub ini: SkinIni,
     pub hitcircle: Option<Tex>,
@@ -146,6 +147,7 @@ pub struct Assets {
 }
 
 /// Exo 2 rasterised at the sizes the HUD uses.
+#[derive(Clone)]
 pub struct TextFonts {
     pub small: TtfFont,
     pub bold_small: TtfFont,

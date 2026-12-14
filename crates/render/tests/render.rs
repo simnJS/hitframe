@@ -19,12 +19,16 @@ fn skin() -> Arc<Skin> {
 
 /// A renderer, or `None` (test skipped) when the machine has no GPU adapter.
 fn renderer(width: u32, height: u32, format: FrameFormat) -> Option<Renderer> {
-    let settings = RenderSettings {
+    renderer_with(RenderSettings {
         width,
         height,
         frame_format: format,
         ..Default::default()
-    };
+    })
+}
+
+/// A renderer with these settings, or `None` without a GPU adapter.
+fn renderer_with(settings: RenderSettings) -> Option<Renderer> {
     match Renderer::new(sim(), skin(), Some(demo::background(320, 180)), settings) {
         Ok(r) => Some(r),
         Err(e) if format!("{e:#}").contains("no GPU adapter") => {
@@ -247,4 +251,153 @@ fn empty_skin_and_no_background_still_render() {
     // Slider bodies and text-based HUD need no skin textures.
     let img = r.render_image(sim.objects[4].start_time + 100.0).unwrap();
     assert!(img.pixels().any(|p| p.0[0] > 100));
+}
+
+/// Every customisation option on (with out-of-range values to clamp).
+fn everything_on(width: u32, height: u32) -> RenderSettings {
+    RenderSettings {
+        width,
+        height,
+        frame_format: FrameFormat::Rgba,
+        break_dim: -3.0,
+        background_blur: 7.0,
+        background_parallax: true,
+        kiai_flash: true,
+        cursor_trail_length: 100.0,
+        cursor_trail_glow: true,
+        cursor_rainbow: true,
+        cursor_ripples: true,
+        cursor_scale_to_cs: true,
+        skin_cursor: false,
+        slider_snaking_in: false,
+        slider_snaking_out: true,
+        approach_circles: false,
+        combo_numbers: false,
+        hit_lighting: true,
+        objects_rainbow: true,
+        objects_flash_to_beat: true,
+        show_slider_breaks: true,
+        combo_colors: vec![[255, 0, 0]],
+        playfield_scale: 0.0,
+        playfield_borders: true,
+        hud_scale: 9.0,
+        motion_blur: 99,
+        results_screen_s: 3.0,
+        hud: osu_renderer::HudSettings {
+            unstable_rate: true,
+            strain_graph: true,
+            aim_error_meter: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn every_option_renders_and_streams() {
+    let Some(mut r) = renderer_with(everything_on(192, 108)) else {
+        return;
+    };
+    // Clamped playfield scale: 0.5 x the 108 / 480 fit.
+    assert!((r.layout().playfield_scale - 0.5 * 108.0 / 480.0).abs() < 1e-6);
+    let sim = sim();
+    let results = r.results_screen().expect("results screen");
+    let mut times: Vec<f64> = demo::key_instants(&sim).into_iter().map(|k| k.1).collect();
+    times.extend([
+        results.start + 50.0,
+        results.start + 1500.0,
+        results.end - 1.0,
+    ]);
+    let mut n = 0;
+    r.render(&times, &mut |f| {
+        assert_eq!(f.len(), 192 * 108 * 4);
+        n += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(n, times.len());
+}
+
+#[test]
+fn results_screen_follows_the_play() {
+    let Some(r) = renderer(64, 36, FrameFormat::Rgba) else {
+        return;
+    };
+    assert!(r.results_screen().is_none() && r.results_screen_start().is_none());
+    let Some(mut r) = renderer_with(RenderSettings {
+        width: 64,
+        height: 36,
+        results_screen_s: 4.0,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let sim = sim();
+    let range = r.results_screen().unwrap();
+    let end = sim
+        .results
+        .iter()
+        .map(|o| o.judged_at)
+        .fold(sim.last_object_time(), f64::max);
+    assert_eq!(range.start, end + 1000.0);
+    assert_eq!(range.end - range.start, 4000.0);
+    assert_eq!(r.results_screen_start(), Some(range.start));
+    // The play fades to black first, then the results come in.
+    let black = r.render_image(range.start + 299.0).unwrap();
+    let shown = r.render_image(range.start + 1000.0).unwrap();
+    let mean = |img: &image::RgbaImage| {
+        img.pixels()
+            .map(|p| p.0[0] as u64 + p.0[1] as u64 + p.0[2] as u64)
+            .sum::<u64>()
+            / (img.width() * img.height()) as u64
+    };
+    assert!(mean(&black) < 15, "{}", mean(&black));
+    assert!(mean(&shown) > mean(&black) + 5);
+}
+
+#[test]
+fn motion_blur_averages_sub_frames() {
+    let samples = 4u32;
+    let settings = |motion_blur| RenderSettings {
+        width: 160,
+        height: 90,
+        frame_format: FrameFormat::Rgba,
+        motion_blur,
+        ..Default::default()
+    };
+    let Some(mut sharp) = renderer_with(settings(1)) else {
+        return;
+    };
+    let mut blurred = renderer_with(settings(samples)).unwrap();
+    let sim = sim();
+    // Mid-stream: objects and cursor move fast.
+    let t = sim.objects[10].start_time;
+    let step = 1000.0 / 60.0 / samples as f64;
+    let subs: Vec<image::RgbaImage> = (0..samples)
+        .map(|k| {
+            sharp
+                .render_image(t - (samples - 1 - k) as f64 * step)
+                .unwrap()
+        })
+        .collect();
+    let img = blurred.render_image(t).unwrap();
+    let mut worst = 0i32;
+    let mut differs = false;
+    for (i, p) in img.pixels().enumerate() {
+        let (x, y) = (i as u32 % 160, i as u32 / 160);
+        for (c, v) in p.0.iter().take(3).enumerate() {
+            let avg = subs
+                .iter()
+                .map(|s| s.get_pixel(x, y).0[c] as i32)
+                .sum::<i32>() as f32
+                / samples as f32;
+            worst = worst.max((*v as i32 - avg.round() as i32).abs());
+            differs |= subs[0].get_pixel(x, y).0[c] != subs[3].get_pixel(x, y).0[c];
+        }
+    }
+    assert!(differs, "sub-frames should differ");
+    assert!(
+        worst <= 2,
+        "blurred frame is not the sub-frame average ({worst})"
+    );
 }

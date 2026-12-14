@@ -7,7 +7,8 @@
 //! (what the encoder gets) and RGBA, and prints frames per second. The sink
 //! reads one byte per 4 KiB page of every frame (so the data really reached
 //! host memory); a second run copies whole frames into a buffer, as an
-//! encoder pipe would.
+//! encoder pipe would. Then 1080p60 YUV with motion blur at 1, 4 and 8
+//! sub-frames per frame.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -72,6 +73,28 @@ fn main() -> anyhow::Result<()> {
                 format.frame_bytes(w, h) as f64 / 1e6,
             );
         }
+    }
+    for samples in [1u32, 4, 8] {
+        let settings = RenderSettings {
+            motion_blur: samples,
+            player_name: Some("bench".into()),
+            ..Default::default()
+        };
+        let mut r = Renderer::new(sim.clone(), skin.clone(), Some(bg.clone()), settings)?;
+        r.render(&times[..60.min(times.len())], &mut |_| Ok(()))?;
+        let mut checksum = 0u64;
+        let t0 = Instant::now();
+        r.render(&times, &mut |f| {
+            for i in (0..f.len()).step_by(4096) {
+                checksum = checksum.wrapping_add(f[i] as u64);
+            }
+            Ok(())
+        })?;
+        let fps = frames as f64 / t0.elapsed().as_secs_f64();
+        println!(
+            "1920x1080 yuv420p  motion blur x{samples}: {fps:7.1} fps ({:7.1} sub-frames/s)  [checksum {checksum}]",
+            fps * samples as f64
+        );
     }
     Ok(())
 }

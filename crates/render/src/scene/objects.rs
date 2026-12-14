@@ -15,6 +15,8 @@ const HIT_FADE: f64 = 240.0;
 const MISS_FADE: f64 = 100.0;
 /// Fade out of a slider after its end.
 const SLIDER_FADE: f64 = 240.0;
+/// Hit lighting lifetime.
+const LIGHTING_DURATION: f64 = 600.0;
 
 /// Which circle textures to use.
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +70,16 @@ impl Scene {
             }
             _ => (a.hitcircle, &a.hitcircle_overlay),
         };
+        let (color, scale) = if self.settings.objects_flash_to_beat && self.pulse > 0.0 {
+            // Kiai: pulse bigger and brighter on each beat.
+            let p = self.pulse;
+            (
+                color.map(|c| c + (1.0 - c) * 0.4 * p),
+                scale * (1.0 + 0.06 * p),
+            )
+        } else {
+            (color, scale)
+        };
         let s = self.object_scale() * scale;
         let center = self.layout.osu_to_screen(pos);
         if let Some(tex) = base {
@@ -75,14 +87,14 @@ impl Scene {
         }
         let overlay_tex = overlay.frame(t.max(0.0), 1000.0 / 2.0, true).copied();
         let draw_number = |fb: &mut FrameBuilder| {
-            if let Some((n, number_alpha)) = number {
+            if let Some((n, number_alpha)) = number.filter(|_| self.settings.combo_numbers) {
                 let text = n.to_string();
                 a.hitcircle_font.draw(
                     fb,
                     &text,
                     center,
                     Vec2::splat(0.5),
-                    self.object_scale() * 0.8,
+                    s * 0.8,
                     rgba(WHITE, alpha * number_alpha),
                 );
             }
@@ -202,27 +214,28 @@ impl Scene {
         }
 
         // Snaking in over the first third of the approach.
-        let snake = clamp01((t - appear) / (d.preempt / 3.0));
-        let snake_len = geom.total() * snake;
-        self.scratch.clear();
-        for (p, c) in geom.points.iter().zip(&geom.cum) {
-            if *c <= snake_len {
-                self.scratch.push(self.layout.osu_to_screen(*p));
-            } else {
-                break;
+        let snake = if self.settings.slider_snaking_in {
+            clamp01((t - appear) / (d.preempt / 3.0))
+        } else {
+            1.0
+        };
+        let total = geom.total();
+        let (mut from, mut to) = (0.0, total * snake);
+        let spans = data.spans.max(1);
+        if self.settings.slider_snaking_out && t > o.start_time && data.span_duration > 0.0 {
+            // The last span's body shrinks behind the ball.
+            let last_start = o.start_time + (spans - 1) as f64 * data.span_duration;
+            if t >= last_start {
+                let ball = data.progress_at(o.start_time, t.min(o.end_time)) * total;
+                if (spans - 1) % 2 == 0 {
+                    from = ball;
+                } else {
+                    to = to.min(ball);
+                }
             }
         }
-        let n = self.scratch.len();
-        if n < geom.points.len() && n > 0 {
-            let (a, b) = (geom.points[n - 1], geom.points[n]);
-            let seg = geom.cum[n] - geom.cum[n - 1];
-            let k = if seg > 0.0 {
-                (snake_len - geom.cum[n - 1]) / seg
-            } else {
-                0.0
-            };
-            self.scratch.push(self.layout.osu_to_screen(a.lerp(b, k)));
-        }
+        self.scratch.clear();
+        sub_path(geom, from, to, &self.layout, &mut self.scratch);
         let border = match (sim.info.slider_border, self.settings.beatmap_colors) {
             (Some(c), true) => rgb(c),
             _ => rgb(self.assets.ini.slider_border),
@@ -245,7 +258,6 @@ impl Scene {
         fb.body(&self.scratch, &style);
 
         let os = self.object_scale();
-        let spans = data.spans.max(1);
         let span_ms = data.span_duration;
         let elapsed = t - o.start_time;
         let current_span = if span_ms > 0.0 {
@@ -501,7 +513,7 @@ impl Scene {
         let spins = (rotation.abs() / TAU).min(res.map(|r| r.spins).unwrap_or(f32::MAX).max(0.0));
         let progress = (spins / required).clamp(0.0, 1.0);
         let center = self.layout.osu_to_screen(Vec2::new(256.0, 192.0));
-        let hs = self.layout.hud_scale;
+        let hs = self.layout.skin_scale;
         let a = &self.assets;
 
         if a.spinner_top.is_some() || a.spinner_background.is_none() {
@@ -720,6 +732,60 @@ impl Scene {
         }
     }
 
+    /// Additive glow under hit objects when hit (skin `lighting`, else a
+    /// soft disc), in the object's colour.
+    pub(super) fn draw_lighting(&self, t: f64, fb: &mut FrameBuilder) {
+        let lo = self
+            .bursts
+            .partition_point(|b| b.time < t - LIGHTING_DURATION);
+        let hi = self.bursts.partition_point(|b| b.time <= t);
+        let os = self.object_scale();
+        for b in &self.bursts[lo..hi] {
+            if b.judgment == Judgment::Miss {
+                continue;
+            }
+            let k = clamp01((t - b.time) / LIGHTING_DURATION);
+            let alpha = (1.0 - k) * clamp01((t - b.time) / 40.0);
+            let color = rgba(self.colors[b.object], alpha);
+            let pos = self.layout.osu_to_screen(b.pos);
+            let scale = 1.2 + 0.6 * ease_out(k);
+            match self.assets.lighting {
+                Some(tex) => fb.sprite(&tex, pos, Vec2::splat(os * scale), 0.0, color),
+                None => fb.glow(pos, 128.0 * os * scale, color),
+            }
+            fb.additive();
+        }
+    }
+
+    /// A small red mark with a cross where a slider broke the combo.
+    pub(super) fn draw_slider_breaks(&self, t: f64, fb: &mut FrameBuilder) {
+        let lo = self
+            .slider_breaks
+            .partition_point(|b| b.0 < t - super::SLIDER_BREAK_DURATION);
+        let hi = self.slider_breaks.partition_point(|b| b.0 <= t);
+        let r = self.radius * self.layout.playfield_scale * 0.32;
+        for &(time, pos) in &self.slider_breaks[lo..hi] {
+            let e = t - time;
+            let alpha = clamp01(e / 80.0) * (1.0 - clamp01((e - 700.0) / 400.0));
+            let pop = 1.0 + 0.4 * (1.0 - ease_out(clamp01(e / 150.0)));
+            let center = self.layout.osu_to_screen(pos)
+                - Vec2::new(0.0, self.radius * self.layout.playfield_scale * 0.9);
+            let r = r * pop;
+            fb.pie(center, r, 0.0, 1.0, [0.86, 0.1, 0.12, 0.92 * alpha]);
+            fb.pie(
+                center,
+                r,
+                r - 1.5 * pop.max(1.0),
+                1.0,
+                rgba(WHITE, 0.9 * alpha),
+            );
+            let half = Vec2::new(r * 0.55, r * 0.13);
+            for a in [PI / 4.0, -PI / 4.0] {
+                fb.rotated_rect(center, half, a, half.y, rgba(WHITE, alpha));
+            }
+        }
+    }
+
     pub(super) fn draw_bursts(&self, t: f64, fb: &mut FrameBuilder) {
         let lo = self
             .bursts
@@ -777,6 +843,43 @@ impl Scene {
             fb.sprite(tex, pos, Vec2::splat(os * scale), rot, rgba(WHITE, alpha));
         }
     }
+}
+
+/// Screen-space points of the slider path between arc lengths `from` and
+/// `to` (osu! px), into `out`.
+fn sub_path(
+    geom: &super::SliderGeom,
+    from: f32,
+    to: f32,
+    layout: &crate::layout::Layout,
+    out: &mut Vec<Vec2>,
+) {
+    if to < from || geom.points.is_empty() {
+        return;
+    }
+    let at = |len: f32| -> Vec2 {
+        let i = geom.cum.partition_point(|c| *c < len);
+        if i == 0 {
+            return geom.points[0];
+        }
+        if i >= geom.points.len() {
+            return *geom.points.last().unwrap();
+        }
+        let seg = geom.cum[i] - geom.cum[i - 1];
+        let k = if seg > 0.0 {
+            (len - geom.cum[i - 1]) / seg
+        } else {
+            0.0
+        };
+        geom.points[i - 1].lerp(geom.points[i], k)
+    };
+    out.push(layout.osu_to_screen(at(from)));
+    for (p, c) in geom.points.iter().zip(&geom.cum) {
+        if *c > from && *c < to {
+            out.push(layout.osu_to_screen(*p));
+        }
+    }
+    out.push(layout.osu_to_screen(at(to)));
 }
 
 /// Interpolated spinner rotation at `t`.

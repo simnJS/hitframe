@@ -4,6 +4,7 @@
 mod cursor;
 mod hud;
 mod objects;
+mod results;
 
 use std::sync::Arc;
 
@@ -20,6 +21,13 @@ const JUDGMENT_DURATION: f64 = 1100.0;
 /// Follow point lifetime before its fade out (lazer `FollowPoint.PREEMPT`).
 const FOLLOW_POINT_PREEMPT: f64 = 800.0;
 const FOLLOW_POINT_SPACING: f32 = 32.0;
+/// Background parallax: largest shift, as a fraction of the frame size (the
+/// background is enlarged by twice this to keep the edges covered).
+pub(crate) const PARALLAX: f32 = 0.015;
+/// Lifetime of a slider break mark.
+const SLIDER_BREAK_DURATION: f64 = 1100.0;
+/// Columns of the strain graph.
+const STRAIN_COLUMNS: usize = 160;
 
 pub(crate) fn clamp01(x: f64) -> f32 {
     x.clamp(0.0, 1.0) as f32
@@ -46,6 +54,40 @@ pub(crate) fn rgba(c: [f32; 3], a: f32) -> [f32; 4] {
 }
 
 pub(crate) const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Fully saturated colour of hue `h` (turns, any value).
+pub(crate) fn hue(h: f64) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) as f32 * 6.0;
+    let x = 1.0 - ((h % 2.0) - 1.0).abs();
+    match h as u32 {
+        0 => [1.0, x, 0.0],
+        1 => [x, 1.0, 0.0],
+        2 => [0.0, 1.0, x],
+        3 => [0.0, x, 1.0],
+        4 => [x, 0.0, 1.0],
+        _ => [1.0, 0.0, x],
+    }
+}
+
+/// Unstable rate after each hit error: 10 x the (population) standard
+/// deviation of all errors so far, in game time (map ms / `clock_rate`), as
+/// osu! shows it.
+pub(crate) fn unstable_rates(errors: impl IntoIterator<Item = f64>, clock_rate: f64) -> Vec<f64> {
+    let rate = if clock_rate > 0.0 { clock_rate } else { 1.0 };
+    // Welford's running variance.
+    let (mut n, mut mean, mut m2) = (0.0f64, 0.0f64, 0.0f64);
+    errors
+        .into_iter()
+        .map(|e| {
+            let e = e / rate;
+            n += 1.0;
+            let delta = e - mean;
+            mean += delta / n;
+            m2 += delta * (e - mean);
+            10.0 * (m2 / n).max(0.0).sqrt()
+        })
+        .collect()
+}
 
 /// Slider geometry prepared once.
 struct SliderGeom {
@@ -84,6 +126,14 @@ struct Burst {
 struct HitTick {
     time: f64,
     error: f64,
+}
+
+/// Where a circle / slider head was clicked relative to its centre.
+struct AimHit {
+    time: f64,
+    /// Cursor offset in circle radii.
+    offset: Vec2,
+    judgment: Judgment,
 }
 
 /// Press intervals of one key.
@@ -142,20 +192,39 @@ pub struct Scene {
     /// Scratch buffer for slider body points.
     scratch: Vec<Vec2>,
     trail: Vec<(Vec2, f32)>,
+    /// Scratch buffer for the cursor path behind the trail.
+    trail_path: Vec<(Vec2, f64)>,
+    /// Unstable rate after each `hit_ticks` entry.
+    unstable_rate: Vec<f64>,
+    aim_hits: Vec<AimHit>,
+    /// Key presses (time, cursor position) for click ripples.
+    presses: Vec<(f64, Vec2)>,
+    /// Slider breaks (time, position).
+    slider_breaks: Vec<(f64, Vec2)>,
+    /// Strain graph column heights (0..=1) from the first to the last object.
+    strain_columns: Vec<f32>,
+    /// Cursor size factor from circle size (1 when not scaling to CS).
+    cursor_cs_scale: f32,
+    /// Kiai beat pulse at the frame being built (0..=1, 0 outside kiai).
+    pulse: f32,
+    results: results::Results,
 }
 
 impl Scene {
+    /// `settings` must be clamped ([`RenderSettings::clamped`]).
     pub fn new(
         sim: Arc<Simulation>,
         settings: RenderSettings,
+        layout: Layout,
         assets: Assets,
         background_size: Option<Vec2>,
     ) -> Scene {
-        let layout = Layout::new(settings.width, settings.height);
         let d = &sim.difficulty;
         let palette: Vec<[f32; 3]> = {
             let beatmap = &sim.info.combo_colors;
-            let list: &[[u8; 3]] = if settings.beatmap_colors && !beatmap.is_empty() {
+            let list: &[[u8; 3]] = if !settings.combo_colors.is_empty() {
+                &settings.combo_colors
+            } else if settings.beatmap_colors && !beatmap.is_empty() {
                 beatmap
             } else if !assets.ini.combo_colors.is_empty() {
                 &assets.ini.combo_colors
@@ -167,7 +236,14 @@ impl Scene {
         let colors = sim
             .objects
             .iter()
-            .map(|o| palette[o.combo_color_index % palette.len()])
+            .map(|o| {
+                if settings.objects_rainbow {
+                    // A full turn of the colour wheel every 4 s of map.
+                    hue(o.start_time / 4000.0)
+                } else {
+                    palette[o.combo_color_index % palette.len()]
+                }
+            })
             .collect();
 
         let tolerance = 0.25 / layout.playfield_scale;
@@ -293,6 +369,35 @@ impl Scene {
             }
         }
 
+        let unstable_rate = unstable_rates(hit_ticks.iter().map(|h| h.error), d.clock_rate);
+        let aim_hits = sim
+            .objects
+            .iter()
+            .zip(&sim.results)
+            .filter(|(o, _)| !o.is_spinner())
+            .filter_map(|(o, r)| {
+                let h = r.hit_time?;
+                Some(AimHit {
+                    time: h,
+                    offset: (sim.cursor_at(h).pos - o.pos) / d.radius.max(1.0),
+                    judgment: r.head_judgment,
+                })
+            })
+            .collect();
+        let mut presses: Vec<(f64, Vec2)> = keys
+            .iter()
+            .flat_map(|k| k.presses.iter().map(|p| p.0))
+            .map(|t| (t, sim.cursor_at(t).pos))
+            .collect();
+        presses.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let cs = d.cs;
+        // lazer's "scale cursor with circle size": 1 at CS 4.
+        let cursor_cs_scale = if settings.cursor_scale_to_cs {
+            (1.0 - 0.7 * (1.0 + cs - 5.0) / 5.0).max(0.1)
+        } else {
+            1.0
+        };
+
         let mut combo_changes = Vec::new();
         let mut last = 0;
         for (t, s) in &sim.stats {
@@ -328,6 +433,28 @@ impl Scene {
             sim.mods.acronyms().into_iter().map(String::from).collect()
         };
 
+        // Combo lost on a slider tick, repeat or tail.
+        let slider_breaks = sim
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::SliderTick { hit: false }
+                        | EventKind::SliderRepeat { hit: false }
+                        | EventKind::SliderEnd { hit: false }
+                )
+            })
+            .filter(|e| {
+                let before = combo_before(&combo_changes, e.time);
+                let after = combo_after(&combo_changes, e.time);
+                before > 0 && after == 0
+            })
+            .map(|e| (e.time, e.pos))
+            .collect();
+        let strain_columns = strain_columns(&sim);
+        let results = results::Results::new(&sim, &settings, &play_info, &mods, &hit_ticks);
+
         Scene {
             radius: d.radius,
             sim,
@@ -350,6 +477,15 @@ impl Scene {
             mods,
             scratch: Vec::new(),
             trail: Vec::new(),
+            trail_path: Vec::new(),
+            unstable_rate,
+            aim_hits,
+            presses,
+            slider_breaks,
+            strain_columns,
+            cursor_cs_scale,
+            pulse: 0.0,
+            results,
         }
     }
 
@@ -387,7 +523,40 @@ impl Scene {
     /// Fill `fb` with the frame at map time `t`.
     pub fn build(&mut self, t: f64, fb: &mut FrameBuilder) {
         fb.clear();
+        if let Some(r) = self.results.range.clone()
+            && t >= r.start
+        {
+            let since = t - r.start;
+            let fade_out = self.results.fade_ms;
+            if since >= fade_out {
+                self.draw_results(t, fb);
+                fb.finish();
+                return;
+            }
+            // Fade the play out to black before the results come in.
+            self.build_play(t, fb);
+            let k = clamp01(since / fade_out);
+            let screen = Vec2::new(self.layout.width, self.layout.height);
+            fb.rect(Vec2::ZERO, screen, 0.0, [0.0, 0.0, 0.0, k]);
+            fb.finish();
+            return;
+        }
+        self.build_play(t, fb);
+        fb.finish();
+    }
+
+    /// Map-time range of the results screen.
+    pub fn results_screen(&self) -> Option<std::ops::Range<f64>> {
+        self.results.range.clone()
+    }
+
+    /// The play at `t`: background, objects, HUD, cursor.
+    fn build_play(&mut self, t: f64, fb: &mut FrameBuilder) {
+        self.pulse = self.kiai_pulse(t);
         self.draw_background(t, fb);
+        if self.settings.playfield_borders {
+            self.draw_playfield_borders(fb);
+        }
         let range = self.visible_objects(t);
         // Spinners below everything else on the playfield (as lazer / stable).
         for i in range.clone().rev() {
@@ -406,12 +575,20 @@ impl Scene {
                 ObjectKind::Spinner => {}
             }
         }
+        if self.settings.hit_lighting {
+            self.draw_lighting(t, fb);
+        }
         if self.settings.hit_judgments {
             self.draw_bursts(t, fb);
         }
-        for i in range.rev() {
-            if !self.sim.objects[i].is_spinner() {
-                self.draw_approach(i, t, fb);
+        if self.settings.show_slider_breaks {
+            self.draw_slider_breaks(t, fb);
+        }
+        if self.settings.approach_circles {
+            for i in range.rev() {
+                if !self.sim.objects[i].is_spinner() {
+                    self.draw_approach(i, t, fb);
+                }
             }
         }
         if self.sim.mods.fl() {
@@ -419,7 +596,30 @@ impl Scene {
         }
         self.draw_hud(t, fb);
         self.draw_cursor(t, fb);
-        fb.finish();
+    }
+
+    /// Beat pulse in kiai sections: 1 on each beat, decaying before the next.
+    fn kiai_pulse(&self, t: f64) -> f32 {
+        let info = &self.sim.info;
+        if !info.in_kiai(t) {
+            return 0.0;
+        }
+        let Some((beat, len, _)) = info.beat_at(t) else {
+            return 0.0;
+        };
+        let k = clamp01((t - beat) / (len * 0.8).clamp(1.0, 400.0));
+        1.0 - ease_out(k)
+    }
+
+    fn draw_playfield_borders(&self, fb: &mut FrameBuilder) {
+        let a = self.layout.osu_to_screen(Vec2::ZERO);
+        let b = self.layout.osu_to_screen(Vec2::new(512.0, 384.0));
+        let w = (self.layout.playfield_scale * 0.75).max(1.5);
+        let c = rgba(WHITE, 0.55);
+        fb.rect(Vec2::new(a.x - w, a.y - w), Vec2::new(b.x + w, a.y), 0.0, c);
+        fb.rect(Vec2::new(a.x - w, b.y), Vec2::new(b.x + w, b.y + w), 0.0, c);
+        fb.rect(Vec2::new(a.x - w, a.y), Vec2::new(a.x, b.y), 0.0, c);
+        fb.rect(Vec2::new(b.x, a.y), Vec2::new(b.x + w, b.y), 0.0, c);
     }
 
     fn in_break(&self, t: f64) -> f32 {
@@ -435,33 +635,63 @@ impl Scene {
         k
     }
 
-    fn draw_background(&self, t: f64, fb: &mut FrameBuilder) {
-        let Some(size) = self.background_size else {
-            return;
-        };
-        let screen = Vec2::new(self.layout.width, self.layout.height);
-        // Cover fit, centred.
-        let k = (screen.x / size.x).max(screen.y / size.y);
-        let s = size * k;
-        let min = (screen - s) / 2.0;
-        let mut dim = self.settings.background_dim.clamp(0.0, 1.0);
+    /// Background brightness (1 = undimmed) at `t`.
+    fn background_brightness(&self, t: f64) -> f32 {
+        let mut dim = self.settings.background_dim;
         if self.settings.undim_in_breaks {
             let b = self.in_break(t);
-            dim -= (dim.min(0.3)) * b;
+            let target = self.settings.break_dim.min(dim);
+            dim += (target - dim) * b;
         }
-        fb.background(min, min + s, 1.0 - dim);
+        1.0 - dim
+    }
+
+    fn draw_background(&self, t: f64, fb: &mut FrameBuilder) {
+        let screen = Vec2::new(self.layout.width, self.layout.height);
+        if let Some(size) = self.background_size {
+            // Cover fit, centred; enlarged and shifted against the cursor
+            // with parallax.
+            let mut cover = (screen.x / size.x).max(screen.y / size.y);
+            let mut shift = Vec2::ZERO;
+            if self.settings.background_parallax {
+                cover *= 1.0 + 2.0 * PARALLAX;
+                let c = self.smoothed_cursor(t, 6, 20.0);
+                let rel = ((c - Vec2::new(256.0, 192.0)) / Vec2::new(256.0, 192.0))
+                    .clamp(Vec2::splat(-1.0), Vec2::ONE);
+                shift = -rel * screen * PARALLAX;
+            }
+            let s = size * cover;
+            let min = (screen - s) / 2.0 + shift;
+            fb.background(min, min + s, self.background_brightness(t));
+        }
+        if self.settings.kiai_flash && self.pulse > 0.0 {
+            let downbeat = self
+                .sim
+                .info
+                .beat_at(t)
+                .is_some_and(|(_, _, in_bar)| in_bar == 0);
+            let a = self.pulse * if downbeat { 0.18 } else { 0.1 };
+            fb.rect(Vec2::ZERO, screen, 0.0, rgba(WHITE, a));
+            fb.additive();
+        }
+    }
+
+    /// Cursor position averaged over `n` samples `step` ms apart (weighted
+    /// towards the newest).
+    fn smoothed_cursor(&self, t: f64, n: usize, step: f64) -> Vec2 {
+        let mut sum = Vec2::ZERO;
+        let mut wsum = 0.0;
+        for k in 0..n {
+            let w = 1.0 / (1.0 + k as f32);
+            sum += self.sim.cursor_at(t - k as f64 * step).pos * w;
+            wsum += w;
+        }
+        sum / wsum
     }
 
     fn draw_flashlight(&self, t: f64, fb: &mut FrameBuilder) {
         // The light follows the cursor with a short lag.
-        let mut sum = Vec2::ZERO;
-        let mut wsum = 0.0;
-        for k in 0..8 {
-            let w = 1.0 / (1.0 + k as f32);
-            sum += self.sim.cursor_at(t - k as f64 * 15.0).pos * w;
-            wsum += w;
-        }
-        let center = self.layout.osu_to_screen(sum / wsum);
+        let center = self.layout.osu_to_screen(self.smoothed_cursor(t, 8, 15.0));
         let combo = self.sim.stats_at(t).combo;
         let mut scale = if combo >= 200 {
             0.625
@@ -475,6 +705,56 @@ impl Scene {
         let screen = Vec2::new(self.layout.width, self.layout.height);
         fb.flashlight(screen, center, r, r * 0.35, 1.0);
     }
+}
+
+/// Combo just before `t`, from the (time, combo) changes.
+fn combo_before(changes: &[(f64, u32)], t: f64) -> u32 {
+    let i = changes.partition_point(|c| c.0 < t);
+    if i == 0 { 0 } else { changes[i - 1].1 }
+}
+
+/// Combo right after the changes at `t`.
+fn combo_after(changes: &[(f64, u32)], t: f64) -> u32 {
+    let i = changes.partition_point(|c| c.0 <= t);
+    if i == 0 { 0 } else { changes[i - 1].1 }
+}
+
+/// Strain graph resampled into columns spanning the first to the last
+/// object, each the highest peak it covers, normalised to the hardest.
+fn strain_columns(sim: &Simulation) -> Vec<f32> {
+    let g = &sim.info.strains;
+    if g.peaks.is_empty() || g.section <= 0.0 {
+        return Vec::new();
+    }
+    let first = sim.first_object_time();
+    let last = sim.last_object_time().max(first + 1.0);
+    let step = (last - first) / STRAIN_COLUMNS as f64;
+    let mut cols: Vec<f32> = (0..STRAIN_COLUMNS)
+        .map(|c| {
+            let (a, b) = (first + c as f64 * step, first + (c + 1) as f64 * step);
+            let mut m = g.at(a).max(g.at(b - 1e-6));
+            let mut x = (a - g.start).div_euclid(g.section) * g.section + g.start;
+            while x < b {
+                m = m.max(g.at(x.max(a)));
+                x += g.section;
+            }
+            m as f32
+        })
+        .collect();
+    // Light smoothing so the outline reads as a curve.
+    let raw = cols.clone();
+    for (i, c) in cols.iter_mut().enumerate() {
+        let l = raw[i.saturating_sub(1)];
+        let r = raw[(i + 1).min(raw.len() - 1)];
+        *c = 0.25 * l + 0.5 * *c + 0.25 * r;
+    }
+    let max = cols.iter().copied().fold(0.0f32, f32::max);
+    if max > 0.0 {
+        for c in &mut cols {
+            *c /= max;
+        }
+    }
+    cols
 }
 
 /// Simplify a slider path and measure it.
@@ -591,6 +871,47 @@ mod tests {
                 .fold(f32::MAX, f32::min);
             assert!(d <= 0.25 + 1e-4);
         }
+    }
+
+    #[test]
+    fn unstable_rate_is_ten_standard_deviations() {
+        // Errors -10 and +10: mean 0, standard deviation 10.
+        let ur = unstable_rates([-10.0, 10.0], 1.0);
+        assert_eq!(ur.len(), 2);
+        assert_eq!(ur[0], 0.0);
+        assert!((ur[1] - 100.0).abs() < 1e-9);
+        // Population deviation of 2, 4, 4, 4, 5, 5, 7, 9 is 2.
+        let ur = unstable_rates([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0], 1.0);
+        assert!((ur[7] - 20.0).abs() < 1e-9);
+        // Running values: after 2 and 4, deviation 1.
+        assert!((ur[1] - 10.0).abs() < 1e-9);
+        // DT: map-time errors are 1.5x the game-time ones.
+        let ur = unstable_rates([-15.0, 15.0], 1.5);
+        assert!((ur[1] - 100.0).abs() < 1e-9);
+        // A constant offset is not instability.
+        let ur = unstable_rates([12.0; 5], 1.0);
+        assert!(ur[4].abs() < 1e-9);
+        assert!(unstable_rates(std::iter::empty(), 1.0).is_empty());
+    }
+
+    #[test]
+    fn hues_cycle() {
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(close(hue(0.0), [1.0, 0.0, 0.0]));
+        assert!(close(hue(1.0 / 3.0), [0.0, 1.0, 0.0]));
+        assert!(close(hue(2.0 / 3.0), [0.0, 0.0, 1.0]));
+        assert!(close(hue(1.0 / 6.0), [1.0, 1.0, 0.0]));
+        assert!(close(hue(1.5), hue(0.5)));
+        assert!(close(hue(-0.25), hue(0.75)));
+    }
+
+    #[test]
+    fn combo_lookups() {
+        let c = [(100.0, 1), (200.0, 2), (300.0, 0)];
+        assert_eq!(combo_before(&c, 300.0), 2);
+        assert_eq!(combo_after(&c, 300.0), 0);
+        assert_eq!(combo_before(&c, 50.0), 0);
+        assert_eq!(combo_after(&c, 250.0), 2);
     }
 
     #[test]

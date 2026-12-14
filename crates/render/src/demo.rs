@@ -872,7 +872,7 @@ pub fn simulation_with_mods(mods: Mods) -> Simulation {
         let judged_at = match &o.kind {
             ObjectKind::Circle => hit_time.unwrap_or(o.start_time + difficulty.window_50),
             ObjectKind::Slider(d) => {
-                let release = if i == 11 {
+                let release = if i == 14 {
                     o.start_time + (o.end_time - o.start_time) * 0.6
                 } else {
                     o.end_time
@@ -972,8 +972,15 @@ pub fn simulation_with_mods(mods: Mods) -> Simulation {
         ..Default::default()
     };
     for e in &events {
-        let EventKind::Judgment(j) = e.kind else {
-            continue;
+        let j = match e.kind {
+            EventKind::Judgment(j) => j,
+            // A missed slider tick breaks the combo (a slider break).
+            EventKind::SliderTick { hit: false } if s.combo > 0 => {
+                s.combo = 0;
+                stats.push((e.time, s));
+                continue;
+            }
+            _ => continue,
         };
         match j {
             Judgment::Great => s.n300 += 1,
@@ -1117,6 +1124,14 @@ pub fn simulation_with_mods(mods: Mods) -> Simulation {
             stars: 4.2,
             max_combo,
             main_beat_length: beat,
+            timing_points: vec![osu_sim::TimingPoint {
+                time: 500.0,
+                beat_length: beat,
+                meter: 4,
+            }],
+            // Kiai over the stream and the long slider.
+            kiai: vec![(500.0 + 16.0 * beat, 500.0 + 25.0 * beat)],
+            strains: demo_strains(&objects),
         },
         mods,
         mod_acronyms,
@@ -1132,6 +1147,31 @@ pub fn simulation_with_mods(mods: Mods) -> Simulation {
         final_pp: final_stats.score as f64 / 120.0 * final_stats.accuracy,
         final_stats,
         grade: Grade::A,
+    }
+}
+
+/// Stand-in strain graph for the synthetic map: object density per 400 ms
+/// section, smoothed (the demo map has no .osu for rosu-pp to rate).
+fn demo_strains(objects: &[HitObject]) -> osu_sim::StrainGraph {
+    let section = 400.0;
+    let start = objects.first().map_or(0.0, |o| o.start_time);
+    let end = objects.iter().map(|o| o.end_time).fold(start, f64::max);
+    let n = ((end - start) / section).ceil() as usize + 1;
+    let mut density = vec![0.0f64; n];
+    for o in objects {
+        let i = ((o.start_time - start) / section) as usize;
+        density[i.min(n - 1)] += 1.0;
+    }
+    let mut peaks = vec![0.0; n];
+    let mut decayed = 0.0;
+    for (p, d) in peaks.iter_mut().zip(&density) {
+        decayed = decayed * 0.7 + d;
+        *p = decayed;
+    }
+    osu_sim::StrainGraph {
+        start,
+        section,
+        peaks,
     }
 }
 

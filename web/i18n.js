@@ -64,7 +64,6 @@ const STRINGS = {
     'skin.sourceBuiltin': 'Built-in',
     'skin.sourceUpload': 'Uploaded',
     'skin.noPreview': 'No preview',
-    'skin.uploadButton': 'Upload .osk',
     'skin.uploadCardTitle': 'Upload .osk',
     'skin.uploadCardSub': 'Drop or click · max 100 MB',
     'skin.uploading': 'Uploading skin…',
@@ -75,7 +74,6 @@ const STRINGS = {
     'skin.clearFilters': 'Clear filters',
     'skin.showAll': 'Show all {count} skins',
     'skin.showFewer': 'Show fewer skins',
-    'skin.byAuthor': 'by {author}',
 
     // Settings panel & presets
     'settings.toggleTitle': 'Customise render settings',
@@ -276,6 +274,9 @@ const STRINGS = {
     'summary.musicVol': 'music {pct}%',
     'summary.hitsoundVol': 'hitsounds {pct}%',
     'summary.swEncode': 'CPU encode',
+    'summary.quality.low': 'low quality',
+    'summary.quality.standard': 'standard quality',
+    'summary.quality.high': 'high quality',
 
     // Progress card
     'progress.titleRendering': 'Rendering your replay',

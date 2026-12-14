@@ -460,7 +460,7 @@ export function summarizeChanges(options, t) {
     push('video', cur.codec.toUpperCase());
   }
   if (cur.quality !== def.quality) {
-    push('video', cur.quality);
+    push('video', t(`summary.quality.${cur.quality}`));
   }
   if (cur.hardware_encoding !== def.hardware_encoding) {
     push('video', t('summary.swEncode'));

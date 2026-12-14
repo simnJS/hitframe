@@ -275,6 +275,17 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
     }
   }
 
+  function syncSelectionInPlace() {
+    const selectedId = getSelectedId();
+    for (const card of grid.querySelectorAll('.skin-card[data-skin-id]')) {
+      const active = card.dataset.skinId === selectedId;
+      card.classList.toggle('is-selected', active);
+      card.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const check = card.querySelector('.skin-selected-check');
+      if (check) check.hidden = !active;
+    }
+  }
+
   function buildSkinCard(skin, selectedId) {
     const isSelected = skin.id === selectedId;
     const thumbChildren = [];
@@ -304,9 +315,13 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
       thumbChildren.push(el('span', { class: 'skin-source-badge is-upload' }, t('skin.sourceUpload')));
     }
 
-    if (isSelected) {
-      thumbChildren.push(el('span', { class: 'skin-selected-check', 'aria-hidden': 'true' }, createCheckIcon()));
-    }
+    thumbChildren.push(
+      el(
+        'span',
+        { class: 'skin-selected-check', 'aria-hidden': 'true', hidden: !isSelected },
+        createCheckIcon(),
+      ),
+    );
 
     const authorText = skin.author ? skin.author : '';
 
@@ -320,7 +335,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
         onClick: () => {
           onSelect?.(skin.id);
           updateSelectedBadge();
-          renderGrid();
+          syncSelectionInPlace();
         },
       },
       el('div', { class: 'skin-thumb' }, ...thumbChildren),
@@ -461,6 +476,12 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
   }
 
   // Bind search & upload inputs
+  searchInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+    }
+  });
+
   searchInput?.addEventListener('input', () => {
     local.query = searchInput.value;
     if (clearSearchBtn) clearSearchBtn.hidden = !local.query;
@@ -505,10 +526,6 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
       }
       renderTags();
       updateSelectedBadge();
-      renderGrid();
-    },
-    setExpanded(expanded) {
-      local.expanded = Boolean(expanded);
       renderGrid();
     },
   };

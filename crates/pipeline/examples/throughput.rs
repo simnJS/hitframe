@@ -59,6 +59,7 @@ fn main() -> anyhow::Result<()> {
             quality: Quality::Standard,
             hardware,
             output: out.clone(),
+            stream_dir: None,
         };
         let mut enc = VideoEncoder::start(&opts, None)?;
         let name = enc.encoder_name().to_owned();

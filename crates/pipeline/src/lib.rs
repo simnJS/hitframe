@@ -491,6 +491,7 @@ fn render_video(
         quality: options.quality,
         hardware: options.hardware_encoding,
         output: job.output.clone(),
+        stream_dir: None,
     };
     if job.stream_dir.is_some() {
         // TODO(stream, after 605a9349 lands): osu-encode has no HLS output

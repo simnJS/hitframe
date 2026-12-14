@@ -2,6 +2,8 @@
 //!
 //! * [`VideoEncoder`] runs ffmpeg, takes raw frames on its stdin and writes the
 //!   final MP4, muxing in an audio track when given one.
+//! * [`ChunkedEncoder`] writes one H.264 MP4 from independently rendered frame
+//!   ranges and muxes the audio once, after encoding.
 //! * [`mix_audio`] builds that audio track: the beatmap's music, sped up or
 //!   slowed down for DT / HT (pitch kept) or NC (pitch raised), plus every
 //!   hitsound of the play (beatmap custom samples first, then the skin's),
@@ -16,10 +18,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 mod audio;
+mod chunked;
 mod ffmpeg;
+mod frame_pipe;
+mod hls;
 mod video;
 
 pub use audio::mix_audio;
+pub use chunked::{ChunkSink, ChunkedEncoder};
 pub use video::VideoEncoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,6 +60,9 @@ pub struct VideoOptions {
     /// Use a GPU encoder (NVENC…) when ffmpeg has one that works, else software.
     pub hardware: bool,
     pub output: PathBuf,
+    /// Also publish an EVENT HLS playlist and fMP4 media in this render's directory.
+    #[serde(default)]
+    pub stream_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

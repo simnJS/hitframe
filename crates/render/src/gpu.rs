@@ -829,15 +829,20 @@ impl Gpu {
 
 /// The process's wgpu instance and its adapters, best first: hardware before
 /// software, native APIs before GL; `WGPU_ADAPTER_NAME` (substring) and
-/// `WGPU_BACKEND` narrow the choice, `WGPU_VALIDATION` / `WGPU_DEBUG` set the
-/// instance flags.
+/// `WGPU_BACKEND` narrow the choice.
 ///
 /// Created once and shared by every renderer: renderers are set up and used
 /// from several threads at once (one per video chunk, several renders in the
-/// server), and a Vulkan instance created and its adapters enumerated while
-/// another instance's device works crashed the Khronos validation layer
-/// (SIGSEGV in vkSetDebugUtilsObjectNameEXT; debug builds load it when it is
-/// installed). One instance also saves its setup on every renderer.
+/// server, the tests in parallel). One instance also saves its setup on every
+/// renderer.
+///
+/// Validation (the Khronos Vulkan validation layer, wgpu's debug labels) is off
+/// in every build, debug included, unless `WGPU_VALIDATION=1` / `WGPU_DEBUG=1`
+/// ask for it: with devices created and used from several threads at once the
+/// layer crashed the process (SIGSEGV in libvulkan, in
+/// vkSetDebugUtilsObjectNameEXT), in chunked renders and in the renderer's own
+/// parallel tests alike. `wgpu::InstanceFlags::from_build_config()` would turn
+/// it on in every debug build where the layer is installed.
 fn adapters() -> &'static [wgpu::Adapter] {
     static ADAPTERS: OnceLock<(wgpu::Instance, Vec<wgpu::Adapter>)> = OnceLock::new();
     let (_instance, adapters) = ADAPTERS.get_or_init(|| {
@@ -845,7 +850,7 @@ fn adapters() -> &'static [wgpu::Adapter] {
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::from_build_config().with_env(),
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));

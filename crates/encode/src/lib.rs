@@ -11,11 +11,16 @@
 //! The public API in this file is used by `osu-pipeline`, developed in
 //! parallel: add freely, avoid renaming or removing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use osu_sim::Simulation;
-use osu_skin::Skin;
 use serde::{Deserialize, Serialize};
+
+mod audio;
+mod ffmpeg;
+mod video;
+
+pub use audio::mix_audio;
+pub use video::VideoEncoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,43 +47,13 @@ pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// ffmpeg `-pix_fmt` of the raw input frames ("rgba", "yuv420p").
+    /// Raw input format: "rgba" or planar "yuv420p" (limited-range BT.709).
     pub input_pix_fmt: String,
     pub codec: Codec,
     pub quality: Quality,
     /// Use a GPU encoder (NVENC…) when ffmpeg has one that works, else software.
     pub hardware: bool,
     pub output: PathBuf,
-}
-
-/// An ffmpeg process encoding raw frames written to it.
-pub struct VideoEncoder {
-    _private: (),
-}
-
-impl VideoEncoder {
-    /// Start ffmpeg. `audio`: a track (e.g. from [`mix_audio`]) to mux in,
-    /// starting at video time 0.
-    pub fn start(opts: &VideoOptions, audio: Option<&Path>) -> anyhow::Result<VideoEncoder> {
-        let _ = (opts, audio);
-        anyhow::bail!("osu-encode: VideoEncoder::start not implemented yet")
-    }
-
-    /// Write one raw frame (exactly one frame of `input_pix_fmt` at width x height).
-    pub fn write_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
-        let _ = frame;
-        anyhow::bail!("osu-encode: VideoEncoder::write_frame not implemented yet")
-    }
-
-    /// Close the input, wait for ffmpeg and check it succeeded.
-    pub fn finish(self) -> anyhow::Result<()> {
-        anyhow::bail!("osu-encode: VideoEncoder::finish not implemented yet")
-    }
-
-    /// Name of the ffmpeg encoder in use (e.g. "h264_nvenc", "libx264").
-    pub fn encoder_name(&self) -> &str {
-        ""
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,12 +72,4 @@ pub struct AudioOptions {
     pub duration: f64,
     /// Where to write the mixed track (a format ffmpeg reads: .wav, .flac…).
     pub output: PathBuf,
-}
-
-/// Mix the play's audio track (music + hitsounds) on the video timeline.
-/// Clock rate and pitch come from `sim.difficulty.clock_rate` and `sim.mods`
-/// (NC raises the pitch, DT/HT keep it).
-pub fn mix_audio(sim: &Simulation, skin: &Skin, opts: &AudioOptions) -> anyhow::Result<PathBuf> {
-    let _ = (sim, skin, opts);
-    anyhow::bail!("osu-encode: mix_audio not implemented yet")
 }

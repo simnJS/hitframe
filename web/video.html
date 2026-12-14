@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b10">
+  <title>osu-replay</title>
+  <!--OG_META-->
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/video.js"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/static/logo.svg" alt="" width="34" height="34">
+        <span class="brand-text">
+          <span class="brand-name" data-i18n="brand.name">osu-replay</span>
+        </span>
+      </a>
+      <div class="header-right">
+        <a class="btn btn-secondary btn-sm" href="/" data-i18n="nav.newRender">New render</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content share-main">
+    <div id="share-root" class="share-root"></div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p data-i18n="footer.note">Free, open, and anonymous osu!standard replay rendering. Not affiliated with osu! or ppy.</p>
+    </div>
+  </footer>
+</body>
+</html>

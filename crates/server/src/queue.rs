@@ -90,6 +90,7 @@ async fn run_job(app: Arc<App>, mut render: RenderStatus, input: JobInput) {
                 .then(|| app.paths.skins.join(&render.skin.id).join("skin.osk")),
             output: output.clone(),
             thumbnail: Some(thumbnail.clone()),
+            stream_dir: None,
             work_dir: work_dir.clone(),
             options: input.options,
         };

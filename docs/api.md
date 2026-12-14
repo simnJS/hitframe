@@ -17,6 +17,7 @@ beatmapsets, skin library, SQLite database.
 | `GET /media/{id}.mp4` | the video (HTTP range requests supported) |
 | `GET /media/{id}.jpg` | the thumbnail |
 | `GET /media/{id}.osr` | the replay file (download name: `{player} - {artist} - {title} [{version}].osr`) |
+| `GET /media/{id}/stream/stream.m3u8` and `GET /media/{id}/stream/*` | live HLS stream of the video **while it renders** (EVENT playlist, fMP4 segments, audio included; `#EXT-X-ENDLIST` when complete). `Cache-Control: no-cache` on the playlist. Available from the first segment until some time after `done` (then the MP4 is the reference; the stream may be deleted). |
 
 ## JSON API
 
@@ -94,6 +95,8 @@ Limits the server enforces: width×height ≤ 3840×2160 (even numbers), fps ∈
     "video_duration_s": 103.4, "width": 1920, "height": 1080, "fps": 60,
     "size_bytes": 48123456, "encoder": "h264_nvenc"
   },
+  "stream_url": "/media/aB3dE9xQ/stream/stream.m3u8", // once the first segment exists (rendering), null before
+  "video_duration_s": 103.4,               // known once rendering starts: lets the player decide when to start
   "video_url": "/media/aB3dE9xQ.mp4",      // when done
   "thumbnail_url": "/media/aB3dE9xQ.jpg",  // when done
   "replay_url": "/media/aB3dE9xQ.osr",
@@ -141,3 +144,14 @@ once; the server then downloads replays with it, refreshing the token itself.
 - `GET /auth/osu/callback?code&state` → stores the token pair in
   `$OSU_REPLAY_DATA/osu_token.json`, shows the linked username.
 - Without a linked account, score links fail with `osu_api_not_configured`.
+
+## Progressive playback (watch while it renders)
+
+Renders are much faster than real time, so the share page starts playing the
+HLS `stream_url` as soon as it appears, while the render keeps going ahead of
+the playhead. The player starts only when it can play to the end without
+stalling: remaining render time `(1 - progress) * eta-based estimate` ≤ video
+time left after the current position (plus a small margin); otherwise it shows
+the progress and starts later. When the status becomes `done`, the page keeps
+the current position and switches to the MP4 (`video_url`) at the next
+convenient moment (or on pause / seek), which also enables download.

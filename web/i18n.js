@@ -8,7 +8,7 @@ const LANG_KEY = 'osu_replay_lang';
 const STRINGS = {
   en: {
     // Brand & navigation
-    'brand.name': 'osu-replay',
+    'brand.name': 'Hitframe',
     'nav.label': 'Site',
     'nav.newRender': 'New render',
     'nav.recent': 'Recent renders',
@@ -18,6 +18,8 @@ const STRINGS = {
     'nav.switchTo': 'FR',
     'nav.switchToAria': 'Passer en français',
     'footer.note': 'Free and anonymous osu!standard replay rendering. Not affiliated with osu! or ppy.',
+    'footer.source': 'Open source on GitHub (AGPL-3.0)',
+    'nav.source': 'GitHub',
 
     // Hero
     'hero.title': 'Turn your osu! replays into videos',
@@ -357,9 +359,9 @@ const STRINGS = {
     'recent.thumbAlt': 'A frame of {map}',
 
     // Share page
-    'share.pageTitle': '{artist} - {title} [{version}] · {player} · osu-replay',
-    'share.pageTitleLoading': 'Loading render · osu-replay',
-    'share.pageTitleNotFound': 'Render not found · osu-replay',
+    'share.pageTitle': '{artist} - {title} [{version}] · {player} · Hitframe',
+    'share.pageTitleLoading': 'Loading render · Hitframe',
+    'share.pageTitleNotFound': 'Render not found · Hitframe',
     'share.loading': 'Loading the render…',
     'share.mappedBy': 'mapped by {creator}',
     'share.playedBy': 'Played by {player}',
@@ -412,7 +414,7 @@ const STRINGS = {
   },
 
   fr: {
-    'brand.name': 'osu-replay',
+    'brand.name': 'Hitframe',
     'nav.label': 'Site',
     'nav.newRender': 'Nouveau rendu',
     'nav.recent': 'Rendus récents',
@@ -422,6 +424,8 @@ const STRINGS = {
     'nav.switchTo': 'EN',
     'nav.switchToAria': 'Switch to English',
     'footer.note': 'Rendu de replays osu!standard, gratuit et anonyme. Sans lien avec osu! ni ppy.',
+    'footer.source': 'Code source sur GitHub (AGPL-3.0)',
+    'nav.source': 'GitHub',
 
     'hero.title': 'Transformez vos replays osu! en vidéos',
     'hero.subtitle': 'Déposez un fichier .osr ou collez un lien de score. Vous obtenez un MP4 et une page pour le partager.',
@@ -747,9 +751,9 @@ const STRINGS = {
     'recent.unknownPlayer': 'Joueur inconnu',
     'recent.thumbAlt': 'Une image de {map}',
 
-    'share.pageTitle': '{artist} - {title} [{version}] · {player} · osu-replay',
-    'share.pageTitleLoading': 'Chargement du rendu · osu-replay',
-    'share.pageTitleNotFound': 'Rendu introuvable · osu-replay',
+    'share.pageTitle': '{artist} - {title} [{version}] · {player} · Hitframe',
+    'share.pageTitleLoading': 'Chargement du rendu · Hitframe',
+    'share.pageTitleNotFound': 'Rendu introuvable · Hitframe',
     'share.loading': 'Chargement du rendu…',
     'share.mappedBy': 'mappée par {creator}',
     'share.playedBy': 'Jouée par {player}',

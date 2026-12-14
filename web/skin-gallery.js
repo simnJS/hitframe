@@ -453,7 +453,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
       const fallback = [{
         id: 'default',
         name: t('skin.defaultName'),
-        author: 'osu-replay',
+        author: 'Hitframe',
         source: 'builtin',
         preview_url: null,
         popularity: null,

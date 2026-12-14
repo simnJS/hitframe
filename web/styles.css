@@ -1,5 +1,5 @@
 /*
- * osu-replay. Quiet graphite chrome around the one bright thing on each
+ * Hitframe. Quiet graphite chrome around the one bright thing on each
  * screen: the frames our renderer draws. osu! pink is the only accent:
  * primary action, selection, key figure. The approach circle (a ring closing
  * on a dot) marks render progress and live state, nowhere else.
@@ -226,6 +226,22 @@ figure {
   font-size: 13px;
   line-height: 20px;
   color: var(--text-3);
+}
+
+.footer-inner p + p {
+  margin-top: 4px;
+}
+
+.footer-source a {
+  color: var(--text-2);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+}
+
+.footer-source a:hover {
+  color: var(--text);
+  text-decoration-color: currentColor;
 }
 
 /* Live state: a dot inside its approach ring (signature) */

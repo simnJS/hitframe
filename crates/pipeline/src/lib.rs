@@ -62,6 +62,14 @@ pub struct RenderJob {
     pub output: PathBuf,
     /// Also write a JPEG thumbnail of the play here.
     pub thumbnail: Option<PathBuf>,
+    /// Progressive playback: when set, also publish the video as a live HLS
+    /// stream in this folder while it renders (`stream.m3u8`, an EVENT
+    /// playlist of fMP4 segments of ~1-2 s, each starting on a keyframe,
+    /// listed in timeline order as soon as they are complete, audio included,
+    /// `#EXT-X-ENDLIST` once done), so viewers can watch before the MP4 is
+    /// finished. The final `output` MP4 is still written.
+    #[serde(default)]
+    pub stream_dir: Option<PathBuf>,
     /// Scratch folder for extracted archives and the audio track.
     pub work_dir: PathBuf,
     pub options: RenderOptions,

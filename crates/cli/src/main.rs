@@ -49,6 +49,7 @@ fn main() -> anyhow::Result<()> {
         skin: args.skin,
         output: args.output,
         thumbnail: None,
+        stream_dir: None,
         work_dir,
         options,
     };

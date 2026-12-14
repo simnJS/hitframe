@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Vendored third-party crates are path dependencies (see [patch.crates-io]),
+# not members: their own test suites are not part of this workspace.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,6 +31,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 zip = { version = "9", default-features = false, features = ["deflate"] }
 lzma-rs = "0.3"
 md5 = "0.8"
+
+# rosu-pp 4.0.1 with osu!'s July 2026 star rating & pp update ported in
+# (osu!standard only): see third_party/rosu-pp/NOTICE.md.
+[patch.crates-io]
+rosu-pp = { path = "third_party/rosu-pp" }
 
 # Dependencies (image decoding, LZMA, wgpu…) are slow unoptimized; tests stay quick.
 [profile.dev.package."*"]

@@ -47,3 +47,23 @@ fetch_file "https://osu.ppy.sh/osu/151229" "testdata/maps/Hatsune Miku - Mytholo
 fetch 790045   # Umeboshi Chazuke - Owari to Hajimari no Oto — testdata/replays/owari-to-hajimari-nomod-stable.osr
 fetch_file "$CIRCLECORE/legit/legit-8.osr" testdata/replays/owari-to-hajimari-nomod-stable.osr 809abb194a1c64217490b03961ccbc1d
 fetch_file "https://osu.ppy.sh/osu/1657917" "testdata/maps/Umeboshi Chazuke - Owari to Hajimari no Oto (Yoshimaro) [New Beginning!].osu" 57c33830a2a365dff830cc4f93db4609
+
+# .osu files of the real scores in testdata/pp/scores.json (pp validation,
+# crates/sim/tests/pp_scores.rs), listed as `<beatmap id> <md5>` per line.
+mkdir -p testdata/cache/pp/osu
+missing=0
+while read -r beatmap_id md5; do
+  case "$beatmap_id" in ''|'#'*) continue ;; esac
+  out="testdata/cache/pp/osu/$beatmap_id.osu"
+  [ -s "$out" ] && [ "$(md5sum "$out" | cut -d' ' -f1)" = "$md5" ] && continue
+  ok=0
+  for url in "https://osu.direct/api/osu/$beatmap_id" "https://catboy.best/osu/$beatmap_id" "https://osu.ppy.sh/osu/$beatmap_id"; do
+    if curl -fsSL -m 60 -A "$UA" -o "$out.part" "$url" &&
+      [ "$(md5sum "$out.part" | cut -d' ' -f1)" = "$md5" ]; then
+      mv "$out.part" "$out"; echo "fetched $out"; ok=1; break
+    fi
+    sleep 1
+  done
+  [ "$ok" = 1 ] || { rm -f "$out.part"; echo "could not fetch beatmap $beatmap_id ($md5)" >&2; missing=$((missing + 1)); }
+done < testdata/pp/beatmaps.txt
+[ "$missing" = 0 ] || { echo "$missing pp beatmap(s) missing" >&2; exit 1; }

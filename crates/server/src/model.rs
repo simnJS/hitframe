@@ -120,6 +120,12 @@ pub struct RenderStatus {
     pub replay: ReplayInfo,
     pub beatmap: Option<Beatmap>,
     pub result: Option<RenderResult>,
+    /// Live HLS playlist while rendering, once it lists a segment.
+    #[serde(default)]
+    pub stream_url: Option<String>,
+    /// Length of the video, known once rendering starts.
+    #[serde(default)]
+    pub video_duration_s: Option<f64>,
     pub video_url: Option<String>,
     pub thumbnail_url: Option<String>,
     pub replay_url: String,
@@ -145,6 +151,8 @@ impl RenderStatus {
             beatmap_url: beatmap.as_ref().and_then(Beatmap::url),
             beatmap,
             result: None,
+            stream_url: None,
+            video_duration_s: None,
             video_url: None,
             thumbnail_url: None,
             replay_url: format!("/media/{id}.osr"),
@@ -161,6 +169,8 @@ impl RenderStatus {
         self.queue_position = Some(position);
         self.render_fps = None;
         self.eta_s = None;
+        self.stream_url = None;
+        self.video_duration_s = None;
     }
 }
 

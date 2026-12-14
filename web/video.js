@@ -1,7 +1,8 @@
 /**
  * Share page (`video.html`, served at `/v/{id}`) controller:
  * - Reads render ID from URL path `/v/{id}`
- * - Handles 404, failed, in-progress (live SSE/polling -> transitions to player), and done states
+ * - Handles 404, failed, in-progress (live SSE/polling, video playing while it renders via
+ *   live-player.js -> transitions to the share view, keeping the player and position), and done states
  * - Native <video> player with thumbnail poster
  * - Full play metadata, stats, judgment counts, action buttons (download video/replay, osu.ppy.sh, copy absolute share link)
  */
@@ -145,12 +146,20 @@ function renderInProgress(host, renderId, initialData) {
     renderId,
     initialData,
     showShareLink: false,
+    player: true,
     onDone: (finalData) => {
+      let player = null;
       if (activeProgress) {
+        player = activeProgress.takePlayer();
         activeProgress.destroy();
         activeProgress = null;
       }
-      renderDone(host, finalData);
+      // Keep the live player (and the viewer's position) when it shows the video.
+      if (player && !player.isActive()) {
+        player.destroy();
+        player = null;
+      }
+      renderDone(host, finalData, player);
     },
     onFailed: (failedData) => {
       if (activeProgress) {
@@ -169,8 +178,15 @@ function renderInProgress(host, renderId, initialData) {
   });
 }
 
-function renderDone(host, data) {
-  clearChildren(host);
+function renderDone(host, data, livePlayer = null) {
+  if (livePlayer) {
+    // Never detach the playing <video>: remove everything else around it.
+    for (const child of [...host.children]) {
+      if (child !== livePlayer.element) child.remove();
+    }
+  } else {
+    clearChildren(host);
+  }
 
   const beatmap = data.beatmap || {};
   const replay = data.replay || {};
@@ -194,8 +210,8 @@ function renderDone(host, data) {
   const sharePath = data.share_url || `/v/${encodeURIComponent(data.id)}`;
   const absoluteShareUrl = new URL(sharePath, window.location.origin).href;
 
-  // 1. Native video player
-  const videoEl = el(
+  // 1. Native video player (or the live player, already switched to the MP4)
+  const videoEl = livePlayer ? null : el(
     'video',
     {
       class: 'share-video',
@@ -206,7 +222,7 @@ function renderDone(host, data) {
     },
     el('source', { src: videoUrl, type: 'video/mp4' }),
   );
-  const playerStage = el('div', { class: 'player-stage' }, videoEl);
+  const playerStage = livePlayer ? livePlayer.element : el('div', { class: 'player-stage' }, videoEl);
 
   // 2. Action bar
   const copyLabel = el('span', null, t('share.copyLink'));
@@ -401,7 +417,7 @@ function renderDone(host, data) {
     el('a', { class: 'btn btn-ghost btn-sm', href: '/' }, t('share.renderYourOwn')),
   );
 
-  host.appendChild(playerStage);
+  if (playerStage.parentNode !== host) host.appendChild(playerStage);
   host.appendChild(actionBar);
   host.appendChild(headerCard);
   host.appendChild(statsCard);

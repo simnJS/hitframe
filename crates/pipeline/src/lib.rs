@@ -775,11 +775,9 @@ fn render_chunks(
         }
         drop(finished);
         // Every worker drops its sender when it ends.
-        loop {
-            match finished_rx.recv_timeout(std::time::Duration::from_millis(25)) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            finished_rx.recv_timeout(std::time::Duration::from_millis(25))
+        {
             progress.set_frames_done(done.load(Ordering::Relaxed));
         }
         progress.set_frames_done(done.load(Ordering::Relaxed));

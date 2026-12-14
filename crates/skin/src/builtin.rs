@@ -18,7 +18,7 @@ static BUILTIN_SKIN: OnceLock<Arc<Skin>> = OnceLock::new();
 
 /// Return a shared reference to the cached built-in default skin.
 pub fn builtin_arc() -> Arc<Skin> {
-    Arc::clone(BUILTIN_SKIN.get_or_init(|| Arc::new(generate_builtin_skin())))
+    Arc::clone(BUILTIN_SKIN.get_or_init(|| Arc::new(load_baked_builtin_skin())))
 }
 
 /// Return a cloned handle to the cached built-in default skin (cheap: textures
@@ -27,7 +27,58 @@ pub fn builtin_skin() -> Skin {
     (*builtin_arc()).clone()
 }
 
-fn generate_builtin_skin() -> Skin {
+/// The built-in skin from the pre-baked pixel blob (see `bake.rs`): ~10 ms.
+fn load_baked_builtin_skin() -> Skin {
+    let (textures, sounds) = crate::bake::unbake(crate::bake::BAKED);
+    Skin {
+        ini: builtin_ini(),
+        textures,
+        sounds,
+        fallback: None,
+    }
+}
+
+/// `skin.ini` values of the built-in skin (kept in code: tiny, and the baked blob holds pixels only).
+pub fn builtin_ini() -> SkinIni {
+    SkinIni {
+        name: "osu-replay Default".into(),
+        author: "osu-replay".into(),
+        version: 2.7,
+        animation_framerate: None,
+        cursor_centre: true,
+        cursor_expand: true,
+        cursor_rotate: false,
+        cursor_trail_rotate: false,
+        hit_circle_overlay_above_number: true,
+        slider_ball_flip: false,
+        allow_slider_ball_tint: false,
+        spinner_fade_playfield: false,
+        spinner_no_blink: false,
+        layered_hit_sounds: true,
+        combo_colors: vec![
+            [64, 196, 255],  // Sky cyan
+            [255, 102, 170], // osu! pink
+            [255, 198, 56],  // Warm gold
+            [92, 226, 138],  // Fresh mint
+        ],
+        slider_border: [255, 255, 255],
+        slider_track_override: None,
+        slider_ball: None,
+        spinner_background: None,
+        star_break_additive: [255, 182, 193],
+        input_overlay_text: [22, 28, 42],
+        hit_circle_prefix: "default".into(),
+        hit_circle_overlap: 4,
+        score_prefix: "score".into(),
+        score_overlap: 2,
+        combo_prefix: "score".into(),
+        combo_overlap: 2,
+    }
+}
+
+/// Generate the built-in skin from scratch (slow: ~0.4 s). Only used to bake
+/// `assets/builtin.bin` and to check that it is up to date.
+pub fn generate_builtin_skin() -> Skin {
     let bold = FontRef::try_from_slice(fonts::BOLD).expect("bundled Exo2-Bold.ttf is valid");
 
     let mut textures: HashMap<String, Texture> = HashMap::with_capacity(110);
@@ -395,40 +446,7 @@ fn generate_builtin_skin() -> Skin {
     textures.insert("sliderb".to_string(), sliderb_tex.clone());
     textures.insert("sliderb0".to_string(), sliderb_tex);
 
-    let ini = SkinIni {
-        name: "osu-replay Default".into(),
-        author: "osu-replay".into(),
-        version: 2.7,
-        animation_framerate: None,
-        cursor_centre: true,
-        cursor_expand: true,
-        cursor_rotate: false,
-        cursor_trail_rotate: false,
-        hit_circle_overlay_above_number: true,
-        slider_ball_flip: false,
-        allow_slider_ball_tint: false,
-        spinner_fade_playfield: false,
-        spinner_no_blink: false,
-        layered_hit_sounds: true,
-        combo_colors: vec![
-            [64, 196, 255],  // Sky cyan
-            [255, 102, 170], // osu! pink
-            [255, 198, 56],  // Warm gold
-            [92, 226, 138],  // Fresh mint
-        ],
-        slider_border: [255, 255, 255],
-        slider_track_override: None,
-        slider_ball: None,
-        spinner_background: None,
-        star_break_additive: [255, 182, 193],
-        input_overlay_text: [22, 28, 42],
-        hit_circle_prefix: "default".into(),
-        hit_circle_overlap: 4,
-        score_prefix: "score".into(),
-        score_overlap: 2,
-        combo_prefix: "score".into(),
-        combo_overlap: 2,
-    };
+    let ini = builtin_ini();
 
     Skin {
         ini,

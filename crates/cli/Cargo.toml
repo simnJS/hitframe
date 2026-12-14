@@ -16,3 +16,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap = { version = "4", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1"
+libc = "0.2"

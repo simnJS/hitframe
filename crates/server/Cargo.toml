@@ -7,6 +7,10 @@ publish.workspace = true
 
 [dependencies]
 osu-pipeline.workspace = true
+osu-renderer.workspace = true
+osu-skin.workspace = true
+osu-sim.workspace = true
+image.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,7 +32,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 rosu-map = "0.2"
 rosu-pp = "4"
 percent-encoding = "2"
-url = "2"
+url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

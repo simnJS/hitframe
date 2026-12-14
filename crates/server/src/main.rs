@@ -1,7 +1,9 @@
+mod catalog;
 mod download;
 mod files;
 mod model;
 mod osu;
+mod previews;
 mod queue;
 mod routes;
 mod store;
@@ -15,8 +17,11 @@ use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, ensure};
 use reqwest::Url;
 
+use catalog::Catalog;
 use download::Downloads;
 use files::Paths;
+use model::SkinRef;
+use previews::Previews;
 use queue::FakeRender;
 use store::Store;
 
@@ -31,6 +36,8 @@ struct Config {
     fake_render: Option<FakeRender>,
     /// How long a finished render keeps its live stream (the MP4 replaces it).
     stream_keep: Duration,
+    catalog_path: Option<PathBuf>,
+    skin_prefetch: usize,
 }
 
 impl Config {
@@ -141,6 +148,13 @@ impl Config {
                     .map_or(Ok(3600), |value| value.parse())
                     .context("invalid OSU_REPLAY_STREAM_KEEP_SECS")?,
             ),
+            catalog_path: Some(
+                env::var_os("SKIN_CATALOG_PATH")
+                    .map_or_else(|| "skins/catalog.json".into(), PathBuf::from),
+            ),
+            skin_prefetch: env::var("SKIN_PREFETCH")
+                .map_or(Ok(10), |value| value.parse())
+                .context("invalid SKIN_PREFETCH")?,
         })
     }
 }
@@ -153,6 +167,8 @@ struct App {
     stream_keep: Duration,
     store: Store,
     downloads: Downloads,
+    catalog: Catalog,
+    previews: Previews,
 }
 
 impl App {
@@ -160,6 +176,12 @@ impl App {
         std::fs::create_dir_all(&config.data)?;
         // Absolute paths also work if the pipeline sets an ffmpeg working directory.
         let paths = Paths::new(&config.data.canonicalize()?)?;
+        let previews = Previews::new(paths.skins.clone());
+        let catalog = Catalog::open(
+            config.catalog_path.as_deref(),
+            paths.skins.clone(),
+            previews.clone(),
+        )?;
         Ok(Arc::new(Self {
             paths,
             web: config.web,
@@ -173,7 +195,26 @@ impl App {
                     .map(|osu| osu::Osu::open(osu, &config.data))
                     .transpose()?,
             )?,
+            catalog,
+            previews,
         }))
+    }
+
+    fn skin(&self, id: &str) -> anyhow::Result<Option<SkinRef>> {
+        if let Some(entry) = self.catalog.entry(id) {
+            return Ok(Some(entry.reference()));
+        }
+        self.store.skin(id)
+    }
+
+    fn start_skin_tasks(self: &Arc<Self>, prefetch: usize) -> anyhow::Result<()> {
+        self.previews.schedule("default");
+        for skin in self.store.uploaded_skins()? {
+            self.previews.schedule(&skin.reference.id);
+        }
+        let app = self.clone();
+        tokio::spawn(async move { app.catalog.prefetch(prefetch).await });
+        Ok(())
     }
 }
 
@@ -187,8 +228,10 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let concurrency = config.concurrency;
+    let prefetch = config.skin_prefetch;
     let app = App::open(config)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    app.start_skin_tasks(prefetch)?;
     tokio::spawn(queue::dispatch(app.clone(), concurrency));
     tokio::spawn(stream::janitor(app.clone(), app.stream_keep));
     tracing::info!(address = %listener.local_addr()?, "listening");

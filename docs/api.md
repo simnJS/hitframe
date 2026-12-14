@@ -1,0 +1,128 @@
+# Web API contract (server <-> web front-end)
+
+The server (`crates/server`, binary `osu-replay-server`) serves the static
+front-end from `web/` and this JSON API. Everything is free and anonymous: no
+account, no quotas, no watermark, every resolution / fps / skin option open.
+
+Data lives under `$OSU_REPLAY_DATA` (default `./data`): renders, cached
+beatmapsets, skin library, SQLite database.
+
+## Pages
+
+| Path | Serves |
+|---|---|
+| `GET /` | `web/index.html` — upload form, options, recent renders |
+| `GET /v/{id}` | `web/video.html` with `<!--OG_META-->` in its `<head>` replaced by OpenGraph / Twitter tags for the render (title, description, `og:video` = the MP4, `og:image` = the thumbnail) so the link embeds in Discord & co. 404 page when unknown. |
+| `GET /static/*` | other files of `web/` (`/static/app.js` → `web/app.js`) |
+| `GET /media/{id}.mp4` | the video (HTTP range requests supported) |
+| `GET /media/{id}.jpg` | the thumbnail |
+| `GET /media/{id}.osr` | the replay file (download name: `{player} - {artist} - {title} [{version}].osr`) |
+
+## JSON API
+
+Errors: non-2xx with `{"error": "<code>", "message": "<human text>"}`.
+Codes: `bad_request`, `not_osu_standard`, `invalid_replay`, `replay_url_unsupported`,
+`replay_download_failed`, `osu_api_not_configured`, `beatmap_not_found`
+(the UI then asks for the .osz), `too_large`, `not_found`, `internal`.
+
+### `POST /api/renders` — start a render (multipart/form-data)
+
+| Field | Type | |
+|---|---|---|
+| `replay` | file (.osr, ≤ 10 MB) | either this… |
+| `replay_url` | text | …or a link: an osu! score page (`https://osu.ppy.sh/scores/{id}`, `/scores/osu/{id}`) or a direct http(s) link to a `.osr` file |
+| `beatmap` | file (.osz, ≤ 200 MB), optional | only needed for maps the mirrors don't have |
+| `skin_id` | text, optional | from `GET /api/skins`; default `"default"` |
+| `options` | text (JSON), optional | `RenderOptions` below; missing fields take defaults |
+
+→ `202 {"id": "aB3dE9xQ", "share_url": "/v/aB3dE9xQ", "status_url": "/api/renders/aB3dE9xQ"}`
+
+`RenderOptions` (serde of `osu_pipeline::RenderOptions`, all fields optional):
+
+```json
+{
+  "render": {
+    "width": 1920, "height": 1080, "fps": 60,
+    "background_dim": 0.8, "undim_in_breaks": true,
+    "cursor_size": 1.0, "cursor_trail": true,
+    "beatmap_colors": true, "hit_judgments": true, "hide_300s": false,
+    "follow_points": true,
+    "hud": { "score": true, "combo": true, "accuracy": true, "hp_bar": true,
+             "progress": true, "key_overlay": true, "hit_error_meter": true,
+             "pp_counter": true, "judgment_counter": true, "mods": true,
+             "play_info": true }
+  },
+  "codec": "h264",            // h264 | hevc | av1
+  "quality": "standard",      // low | standard | high
+  "hardware_encoding": true,
+  "music_volume": 0.6, "hitsound_volume": 0.6,
+  "skip_intro": true
+}
+```
+
+Limits the server enforces: width×height ≤ 3840×2160 (even numbers), fps ∈
+{30, 60, 120, 144, 240}; anything else → `bad_request`.
+
+### `GET /api/renders/{id}` — status
+
+```json
+{
+  "id": "aB3dE9xQ",
+  "status": "queued",          // queued | downloading | rendering | done | failed
+  "stage": "rendering",        // pipeline stage when rendering: preparing | simulating | audio | rendering | finalizing | done
+  "progress": 0.42,            // 0..1 overall
+  "queue_position": 0,         // when queued
+  "render_fps": 812.5,         // frames rendered per second, when rendering
+  "eta_s": 7.5,                // estimate, may be null
+  "error": null,               // {"error", "message"} when failed
+  "created_at": 1765720000,    // unix seconds
+  "finished_at": null,
+  "elapsed_s": null,           // render wall time when done
+  "replay": {                  // from the .osr header, known at once
+    "player_name": "simnJS", "mods": ["HD", "DT"],
+    "n300": 143, "n100": 39, "n50": 9, "nmiss": 43,
+    "max_combo": 30, "score": 162513, "accuracy": 0.7564,
+    "played_at": 1765718000, "beatmap_md5": "78f2…"
+  },
+  "beatmap": {                 // once known (after download): osu_sim::BeatmapInfo subset
+    "title": "SAD!", "artist": "XXXTENTACION", "version": "Depression",
+    "creator": "Chromoxx", "beatmap_id": 1593361, "beatmapset_id": 757410,
+    "stars": 4.15
+  },
+  "result": {                  // when done: osu_pipeline::RenderSummary subset
+    "pp": 41.2, "grade": "C", "stats": { …osu_sim::Stats… },
+    "video_duration_s": 103.4, "width": 1920, "height": 1080, "fps": 60,
+    "size_bytes": 48123456, "encoder": "h264_nvenc"
+  },
+  "video_url": "/media/aB3dE9xQ.mp4",      // when done
+  "thumbnail_url": "/media/aB3dE9xQ.jpg",  // when done
+  "replay_url": "/media/aB3dE9xQ.osr",
+  "beatmap_url": "https://osu.ppy.sh/beatmapsets/757410#osu/1593361",
+  "share_url": "/v/aB3dE9xQ",
+  "skin": {"id": "default", "name": "Default"}
+}
+```
+
+### `GET /api/renders/{id}/events` — live status (Server-Sent Events)
+
+Each event: `event: status`, `data:` the same JSON as `GET /api/renders/{id}`.
+Sent on every change (progress at most ~4 times per second); the stream closes
+after `done` or `failed`.
+
+### `GET /api/renders?limit=24&before={unix}` — recent finished renders
+
+`{"renders": [ <status objects, status "done" only, newest first> ]}`
+
+### `GET /api/skins` — skin library
+
+`{"skins": [{"id": "default", "name": "Default", "author": "osu-replay", "preview_url": null}, …]}`
+
+### `POST /api/skins` — add a skin (multipart, field `skin`: .osk ≤ 100 MB)
+
+→ `201 {"id": "…", "name": "…", "author": "…", "preview_url": null}` (same
+skin uploaded twice → same id). The UI uploads a custom skin here, then
+passes its `skin_id` to `POST /api/renders`.
+
+### `GET /api/stats`
+
+`{"renders_total": 123, "renders_queued": 2, "renders_running": 1}`

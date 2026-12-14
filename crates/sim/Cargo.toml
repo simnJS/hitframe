@@ -9,6 +9,12 @@ publish.workspace = true
 osr.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 glam.workspace = true
 rosu-map = "0.2"
 rosu-pp = "4"
+# Same version rosu-pp uses; `serde` lets lazer mods (with settings) be handed to rosu-pp as is.
+rosu-mods = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+md5.workspace = true

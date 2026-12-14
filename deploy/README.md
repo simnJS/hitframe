@@ -16,7 +16,8 @@ rsync -az --delete $B/ vps:builds/osu-replay/
 ssh vps 'cd ~/builds/osu-replay && REV=$(cat .build-rev) \
   && docker buildx build --builder lowcpu --load -f deploy/Dockerfile -t osu-replay:$REV . \
   && cd /srv/infra/stacks/osu-replay \
-  && sed -i "s/^\(OSU_REPLAY_TAG=\).*/\1$REV/" .env && docker compose up -d'
+  && sed -i "s|image: osu-replay:.*|image: osu-replay:$REV|" compose.yaml \
+  && docker compose up -d && git -C /srv/infra commit -q -m "osu-replay $REV" -- stacks/osu-replay/compose.yaml'
 ```
 
 Data (renders, beatmap and skin caches, SQLite) lives in the stack's `data/`.

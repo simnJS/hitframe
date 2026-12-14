@@ -1,0 +1,35 @@
+  1080p render run 1: 9511 fps, 0.30 cores, GPU 7 %, NVENC 0 %, sessions 0 (idle GPU before 6 %)
+  1080p pipe: foreign NVENC session during the run (487 fps), redoing
+  1080p pipe run 1: 696 fps, 1.89 cores, GPU 39 %, NVENC 33 %, sessions 1 (idle GPU before 12 %)
+  1080p zc1 run 1: 991 fps, 0.27 cores, GPU 30 %, NVENC 43 %, sessions 1 (idle GPU before 10 %)
+  1080p zc2 run 1: 1811 fps, 0.47 cores, GPU 31 %, NVENC 72 %, sessions 2 (idle GPU before 5 %)
+  1080p render run 2: 9935 fps, 0.45 cores, GPU 49 %, NVENC 0 %, sessions 0 (idle GPU before 7 %)
+  1080p pipe run 2: 647 fps, 1.65 cores, GPU 32 %, NVENC 34 %, sessions 1 (idle GPU before 8 %)
+  1080p zc1: foreign NVENC session during the run (791 fps), redoing
+  1080p zc1: foreign NVENC session during the run (922 fps), redoing
+  1080p zc1: foreign NVENC session during the run (562 fps), redoing
+  1080p zc1: foreign NVENC session during the run (1004 fps), redoing
+  1080p zc1 run 2: 1012 fps, 0.19 cores, GPU 22 %, NVENC 41 %, sessions 1 (idle GPU before 2 %)
+  1080p zc2 run 2: 1855 fps, 0.39 cores, GPU 31 %, NVENC 84 %, sessions 2 (idle GPU before 2 %)
+  1080p render run 3: 9856 fps, 0.33 cores, GPU 25 %, NVENC 0 %, sessions 0 (idle GPU before 2 %)
+  1080p pipe run 3: 886 fps, 1.49 cores, GPU 44 %, NVENC 43 %, sessions 1 (idle GPU before 7 %)
+  1080p zc1 run 3: 976 fps, 0.29 cores, GPU 28 %, NVENC 43 %, sessions 1 (idle GPU before 6 %)
+  1080p zc2: foreign NVENC session during the run (1066 fps), redoing
+  1080p zc2: foreign NVENC session during the run (1576 fps), redoing
+  1080p zc2: foreign NVENC session during the run (635 fps), redoing
+  1080p zc2 run 3: 1837 fps, 0.41 cores, GPU 31 %, NVENC 66 %, sessions 2 (idle GPU before 6 %)
+  4k render run 1: 3050 fps, 0.10 cores, GPU 38 %, NVENC 0 %, sessions 0 (idle GPU before 5 %)
+  4k pipe: foreign NVENC session during the run (229 fps), redoing
+  4k pipe: foreign NVENC session during the run (206 fps), redoing
+  4k pipe run 1: 229 fps, 1.74 cores, GPU 42 %, NVENC 45 %, sessions 1 (idle GPU before 7 %)
+  4k zc1 run 1: 261 fps, 0.12 cores, GPU 19 %, NVENC 46 %, sessions 1 (idle GPU before 4 %)
+  4k zc2 run 1: 491 fps, 0.22 cores, GPU 26 %, NVENC 89 %, sessions 2 (idle GPU before 4 %)
+  4k render run 2: 2869 fps, 0.10 cores, GPU 31 %, NVENC 0 %, sessions 0 (idle GPU before 4 %)
+  4k pipe run 2: 228 fps, 1.52 cores, GPU 43 %, NVENC 47 %, sessions 1 (idle GPU before 7 %)
+  4k zc1 run 2: 259 fps, 0.11 cores, GPU 18 %, NVENC 46 %, sessions 1 (idle GPU before 4 %)
+  4k zc2: foreign NVENC session during the run (485 fps), redoing
+  4k zc2 run 2: 477 fps, 0.30 cores, GPU 26 %, NVENC 86 %, sessions 2 (idle GPU before 19 %)
+  4k render run 3: 2737 fps, 0.20 cores, GPU 36 %, NVENC 0 %, sessions 0 (idle GPU before 5 %)
+  4k pipe run 3: 148 fps, 1.64 cores, GPU 26 %, NVENC 28 %, sessions 1 (idle GPU before 4 %)
+  4k zc1 run 3: 260 fps, 0.14 cores, GPU 18 %, NVENC 46 %, sessions 1 (idle GPU before 5 %)
+  4k zc2 run 3: 489 fps, 0.24 cores, GPU 26 %, NVENC 89 %, sessions 2 (idle GPU before 7 %)

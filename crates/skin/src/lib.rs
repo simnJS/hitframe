@@ -189,3 +189,10 @@ impl Skin {
         &self.ini.combo_colors
     }
 }
+
+/// UI font (Exo 2, SIL Open Font License, see `assets/fonts/OFL.txt`) for
+/// text that skins don't provide: player name, map title, pp counter…
+pub mod fonts {
+    pub const REGULAR: &[u8] = include_bytes!("../assets/fonts/Exo2-Regular.ttf");
+    pub const BOLD: &[u8] = include_bytes!("../assets/fonts/Exo2-Bold.ttf");
+}

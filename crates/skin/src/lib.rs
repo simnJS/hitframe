@@ -8,12 +8,19 @@
 //! developed in parallel: add freely, avoid renaming or removing.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 pub use image::RgbaImage;
+
+mod builtin;
+mod canvas;
+mod ini;
+mod loader;
+mod sounds;
 
 /// A decoded texture.
 #[derive(Debug, Clone)]
@@ -26,7 +33,10 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(image: RgbaImage, scale: f32) -> Self {
-        Self { image: Arc::new(image), scale }
+        Self {
+            image: Arc::new(image),
+            scale,
+        }
     }
     pub fn width(&self) -> u32 {
         self.image.width()
@@ -104,6 +114,14 @@ impl Default for SkinIni {
     }
 }
 
+impl SkinIni {
+    /// Parse a `skin.ini` document. Missing or malformed entries fall back to
+    /// osu!stable defaults (`SkinIni::default()`).
+    pub fn parse(input: &str) -> Self {
+        ini::parse_skin_ini(input)
+    }
+}
+
 /// A loaded skin. Lookups fall back to the built-in default skin.
 #[derive(Debug, Clone)]
 pub struct Skin {
@@ -122,13 +140,22 @@ pub struct Skin {
 impl Skin {
     /// Load a skin from a `.osk` / `.zip` archive or a folder.
     pub fn load(path: &Path) -> anyhow::Result<Skin> {
-        let _ = path;
-        anyhow::bail!("osu-skin: Skin::load not implemented yet")
+        loader::load_skin(path)
     }
 
-    /// The built-in default skin (generated, no third-party assets).
+    /// Load a skin from any seekable `.osk` / `.zip` archive reader.
+    pub fn load_zip<R: Read + Seek>(reader: R) -> anyhow::Result<Skin> {
+        loader::load_skin_from_zip(reader)
+    }
+
+    /// The built-in default skin (generated at `@2x`, cached, no third-party assets).
     pub fn builtin() -> Skin {
-        Skin::empty()
+        builtin::builtin_skin()
+    }
+
+    /// Shared handle to the cached built-in default skin.
+    pub fn builtin_arc() -> Arc<Skin> {
+        builtin::builtin_arc()
     }
 
     /// A skin with no elements and default ini values (tests, placeholders).
@@ -143,12 +170,12 @@ impl Skin {
 
     /// Add or replace a texture (tests, beatmap-provided skin elements).
     pub fn insert_texture(&mut self, name: &str, texture: Texture) {
-        self.textures.insert(name.to_ascii_lowercase(), texture);
+        self.textures.insert(normalize_key(name), texture);
     }
 
     /// Texture `name` (e.g. "hitcircle"), from this skin or the fallback.
     pub fn texture(&self, name: &str) -> Option<&Texture> {
-        let key = name.to_ascii_lowercase();
+        let key = normalize_key(name);
         self.textures
             .get(&key)
             .or_else(|| self.fallback.as_deref().and_then(|f| f.texture(&key)))
@@ -158,7 +185,7 @@ impl Skin {
     /// "hit300-0"; without, "sliderb0"), else the single texture `name`.
     /// Empty when neither exists. Frames all come from the same skin.
     pub fn animation(&self, name: &str, dash: bool) -> Vec<&Texture> {
-        let key = name.to_ascii_lowercase();
+        let key = normalize_key(name);
         let sep = if dash { "-" } else { "" };
         let frames: Vec<&Texture> = (0..)
             .map_while(|i| self.textures.get(&format!("{key}{sep}{i}")))
@@ -177,7 +204,7 @@ impl Skin {
 
     /// Sound file bytes for `name` (e.g. "normal-hitnormal"), from this skin or the fallback.
     pub fn sound(&self, name: &str) -> Option<&[u8]> {
-        let key = name.to_ascii_lowercase();
+        let key = normalize_key(name);
         self.sounds
             .get(&key)
             .map(|v| v.as_slice())
@@ -188,6 +215,10 @@ impl Skin {
     pub fn combo_colors(&self) -> &[[u8; 3]] {
         &self.ini.combo_colors
     }
+}
+
+fn normalize_key(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
 }
 
 /// UI font (Exo 2, SIL Open Font License, see `assets/fonts/OFL.txt`) for

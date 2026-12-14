@@ -364,13 +364,28 @@ impl<'a> Hitsounds<'a> {
                         Source::Beatmap(path) => fs::read(path)
                             .context("reading sample")
                             .and_then(decode_sample),
-                        Source::Skin(name) => decode_sample(self.skin.sound(name)?.to_vec()),
+                        Source::Skin(name) => {
+                            // Skin::sound chooses the supplied file before the
+                            // fallback. An empty override is an intentional mute.
+                            let bytes = self.skin.sound(name)?;
+                            if bytes.is_empty() {
+                                return None;
+                            }
+                            decode_sample(bytes.to_vec())
+                        }
                     };
                     match result {
                         Ok(sample) if !sample.is_empty() => Some(sample),
                         Ok(_) => None,
                         Err(error) => {
-                            tracing::warn!(name, %error, "could not decode hitsound");
+                            match source {
+                                Source::Beatmap(_) => {
+                                    tracing::warn!(name, %error, "could not decode hitsound");
+                                }
+                                Source::Skin(_) => {
+                                    tracing::debug!(name, %error, "muting undecodable skin hitsound");
+                                }
+                            }
                             None
                         }
                     }
@@ -459,6 +474,23 @@ mod tests {
     use super::*;
     use osu_sim::Samples;
 
+    fn wav(value: f32) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut cursor,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        writer.write_sample(value).unwrap();
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
     #[test]
     fn normal_and_added_layers_use_separate_sets() {
         let mut event = HitsoundEvent {
@@ -502,22 +534,6 @@ mod tests {
 
     #[test]
     fn custom_samples_use_case_insensitive_names_and_fall_back_to_skin() -> Result<()> {
-        fn wav(value: f32) -> Vec<u8> {
-            let mut cursor = Cursor::new(Vec::new());
-            let mut writer = hound::WavWriter::new(
-                &mut cursor,
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: RATE,
-                    bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
-                },
-            )
-            .unwrap();
-            writer.write_sample(value).unwrap();
-            writer.finalize().unwrap();
-            cursor.into_inner()
-        }
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("SOFT-hitwhistle.WAV"), wav(0.25))?;
         fs::write(dir.path().join("Soft-HitWhistle2.Wav"), wav(0.5))?;
@@ -544,6 +560,33 @@ mod tests {
             );
         }
         assert_eq!(hitsounds.decoded.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_truncated_skin_samples_mute_the_fallback() -> Result<()> {
+        let mut fallback = Skin::empty();
+        for name in ["drum-hitfinish", "normal-hitclap", "soft-slidertick"] {
+            fallback.sounds.insert(name.to_owned(), wav(0.25).into());
+        }
+        let mut skin = Skin::empty();
+        skin.fallback = Some(fallback.into());
+        skin.sounds
+            .insert("drum-hitfinish".into(), Vec::new().into());
+        let mut truncated = wav(0.5);
+        truncated.truncate(12);
+        skin.sounds
+            .insert("normal-hitclap".into(), truncated.into());
+
+        let mut hitsounds = Hitsounds::new(&skin, None)?;
+        for _ in 0..2 {
+            assert!(hitsounds.resolve("drum-hitfinish", 0, None).is_none());
+            assert!(hitsounds.resolve("normal-hitclap", 0, None).is_none());
+        }
+        assert_eq!(
+            hitsounds.resolve("soft-slidertick", 0, None),
+            Some(&[[0.25; 2]][..])
+        );
         Ok(())
     }
 

@@ -8,33 +8,20 @@ use reqwest::{
 };
 use serde::Deserialize;
 use tempfile::TempPath;
-use tokio::{io::AsyncWriteExt, sync::Mutex, time::Instant};
+use tokio::io::AsyncWriteExt;
 
 use crate::{
     files::{BEATMAP_LIMIT, REPLAY_LIMIT, temp_file},
     model::{ApiError, ApiResult},
+    osu::{Osu, ScoreBeatmap, ScoreLink, not_linked},
 };
 
-const AGENT: &str = "osu-replay-renderer/0.1";
-const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const AGENT: &str = "osu-replay-renderer/0.1";
+pub const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone)]
 pub struct Downloads {
     public: Client,
-    osu: Client,
-    credentials: Option<Credentials>,
-    token: Arc<Mutex<Option<Token>>>,
-}
-
-#[derive(Clone)]
-pub struct Credentials {
-    pub id: u64,
-    pub secret: String,
-}
-
-struct Token {
-    value: String,
-    expires_at: Instant,
+    pub osu: Option<Osu>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,7 +31,7 @@ pub struct MirrorMap {
 }
 
 impl Downloads {
-    pub fn new(credentials: Option<Credentials>) -> anyhow::Result<Self> {
+    pub fn new(osu: Option<Osu>) -> anyhow::Result<Self> {
         let public = Client::builder()
             .user_agent(AGENT)
             .no_proxy()
@@ -59,87 +46,50 @@ impl Downloads {
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(120))
             .build()?;
-        let osu = Client::builder()
-            .user_agent(AGENT)
-            .no_proxy()
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(REPLAY_TIMEOUT)
-            .build()?;
-        Ok(Self {
-            public,
-            osu,
-            credentials,
-            token: Arc::default(),
-        })
+        Ok(Self { public, osu })
     }
 
-    pub async fn replay(&self, input: &str, dir: &Path) -> ApiResult<TempPath> {
-        let url = Url::parse(input.trim()).map_err(|_| unsupported())?;
+    pub async fn replay(
+        &self,
+        input: &str,
+        dir: &Path,
+    ) -> ApiResult<(TempPath, Option<ScoreBeatmap>)> {
+        let input = input.trim();
+        let url = Url::parse(input)
+            .or_else(|error| {
+                if input.starts_with("osu.ppy.sh/") {
+                    Url::parse(&format!("https://{input}"))
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|_| unsupported())?;
         if !public_url(&url) {
             return Err(unsupported());
         }
-        let request = if let Some(id) = score_id(&url) {
-            let token = self.access_token().await?;
-            self.public
-                .get(format!("https://osu.ppy.sh/api/v2/scores/{id}/download"))
-                .timeout(REPLAY_TIMEOUT)
-                .bearer_auth(token)
-        } else if percent_encoding::percent_decode_str(url.path())
+        if let Some(link) = score_link(&url) {
+            return self
+                .osu
+                .as_ref()
+                .ok_or_else(not_linked)?
+                .replay(link, dir)
+                .await;
+        }
+        if !percent_encoding::percent_decode_str(url.path())
             .decode_utf8_lossy()
             .to_ascii_lowercase()
             .ends_with(".osr")
         {
-            self.public.get(url).timeout(REPLAY_TIMEOUT)
-        } else {
             return Err(unsupported());
-        };
-        let response = request
+        }
+        let response = self
+            .public
+            .get(url)
+            .timeout(REPLAY_TIMEOUT)
             .send()
             .await
             .map_err(|error| download_failed(error.without_url()))?;
-        save_response(response, dir, REPLAY_LIMIT).await
-    }
-
-    async fn access_token(&self) -> ApiResult<String> {
-        let credentials = self.credentials.as_ref().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "osu_api_not_configured",
-                "Score links require osu! API credentials. Upload the .osr replay instead.",
-            )
-        })?;
-        let mut cached = self.token.lock().await;
-        let now = Instant::now();
-        if let Some(token) = cached.as_ref().filter(|token| now < token.expires_at) {
-            return Ok(token.value.clone());
-        }
-
-        #[derive(Deserialize)]
-        struct OAuthResponse {
-            access_token: String,
-            expires_in: u64,
-        }
-
-        let response = self
-            .osu
-            .post("https://osu.ppy.sh/oauth/token")
-            .json(&serde_json::json!({
-                "client_id": credentials.id, "client_secret": credentials.secret,
-                "grant_type": "client_credentials", "scope": "public",
-            }))
-            .send()
-            .await
-            .map_err(download_failed)?;
-        let bytes = response_bytes(response, 64 * 1024).await?;
-        let response: OAuthResponse = serde_json::from_slice(&bytes).map_err(download_failed)?;
-        let expires_at =
-            now + Duration::from_secs(response.expires_in.min(86_400).saturating_sub(30));
-        *cached = Some(Token {
-            value: response.access_token.clone(),
-            expires_at,
-        });
-        Ok(response.access_token)
+        Ok((save_response(response, dir, REPLAY_LIMIT).await?, None))
     }
 
     pub async fn lookup(&self, md5: &str) -> ApiResult<MirrorMap> {
@@ -194,7 +144,7 @@ fn unsupported() -> ApiError {
     )
 }
 
-fn download_failed(error: impl std::fmt::Display) -> ApiError {
+pub fn download_failed(error: impl std::fmt::Display) -> ApiError {
     tracing::debug!(%error, "download failed");
     ApiError::new(
         StatusCode::BAD_GATEWAY,
@@ -213,7 +163,7 @@ fn check_response(response: &reqwest::Response, limit: u64) -> ApiResult<()> {
     Ok(())
 }
 
-async fn response_bytes(mut response: reqwest::Response, limit: u64) -> ApiResult<Vec<u8>> {
+pub async fn response_bytes(mut response: reqwest::Response, limit: u64) -> ApiResult<Vec<u8>> {
     check_response(&response, limit)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(download_failed)? {
@@ -225,7 +175,7 @@ async fn response_bytes(mut response: reqwest::Response, limit: u64) -> ApiResul
     Ok(bytes)
 }
 
-async fn save_response(
+pub async fn save_response(
     mut response: reqwest::Response,
     dir: &Path,
     limit: u64,
@@ -244,25 +194,28 @@ async fn save_response(
     Ok(path)
 }
 
-fn score_id(url: &Url) -> Option<u64> {
+fn score_link(url: &Url) -> Option<ScoreLink> {
     if url.host_str() != Some("osu.ppy.sh") || url.port().is_some() {
         return None;
     }
-    let parts: Vec<_> = url.path().trim_end_matches('/').split('/').collect();
-    let id = match parts.as_slice() {
-        ["", "scores", id]
-        | [
-            "",
-            "scores",
-            "osu" | "taiko" | "fruits" | "catch" | "mania",
-            id,
-        ] => id,
-        _ => return None,
+    let mut parts = url.path_segments()?;
+    if parts.next()? != "scores" {
+        return None;
+    }
+    let next = parts.next()?;
+    let mode = match next {
+        "osu" => Some("osu"),
+        "taiko" => Some("taiko"),
+        "fruits" | "catch" => Some("fruits"),
+        "mania" => Some("mania"),
+        _ => None,
     };
+    let id = if mode.is_some() { parts.next()? } else { next };
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    id.parse().ok().filter(|id| *id > 0)
+    let id = id.parse().ok().filter(|id| *id != 0)?;
+    Some(ScoreLink { mode, id })
 }
 
 fn public_url(url: &Url) -> bool {
@@ -329,20 +282,24 @@ mod tests {
 
     #[test]
     fn score_links() {
-        for input in [
-            "https://osu.ppy.sh/scores/42",
-            "https://osu.ppy.sh/scores/osu/42/",
-            "https://osu.ppy.sh/scores/taiko/42?x=3",
+        for (input, mode) in [
+            ("https://osu.ppy.sh/scores/7781830404", None),
+            ("https://osu.ppy.sh/scores/42/extra?x=3", None),
+            ("https://osu.ppy.sh/scores/osu/42/download/", Some("osu")),
+            ("https://osu.ppy.sh/scores/taiko/42?x=3", Some("taiko")),
         ] {
-            assert_eq!(score_id(&Url::parse(input).unwrap()), Some(42));
+            let link = score_link(&Url::parse(input).unwrap()).unwrap();
+            assert_eq!(link.mode, mode);
+            assert!(link.id == 42 || link.id == 7781830404);
         }
         for input in [
             "https://example.com/scores/42",
             "https://osu.ppy.sh/b/42",
-            "https://osu.ppy.sh/scores/osu/42/extra",
+            "https://osu.ppy.sh/s/42",
             "https://osu.ppy.sh/scores/+42",
+            "https://osu.ppy.sh/scores/osu/0",
         ] {
-            assert_eq!(score_id(&Url::parse(input).unwrap()), None);
+            assert_eq!(score_link(&Url::parse(input).unwrap()), None);
         }
     }
 

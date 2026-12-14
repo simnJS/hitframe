@@ -32,7 +32,7 @@ fn config(dir: &TempDir) -> Config {
         web: dir.path().join("web"),
         concurrency: 1,
         public_url: Some("https://replays.example".parse().unwrap()),
-        credentials: None,
+        osu: None,
         fake_render: true,
     }
 }
@@ -357,4 +357,219 @@ fn queued_and_interrupted_renders_recover_in_fifo_order() {
         assert_eq!(store.next().unwrap().unwrap().0.id, id);
     }
     assert!(store.next().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn osu_oauth_links_refreshes_and_downloads_scores() {
+    use axum::{
+        Json,
+        extract::State,
+        routing::{get as get_route, post as post_route},
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new()
+        .route("/oauth/token", post_route(
+            |State(refreshes): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                assert_eq!(body["client_id"], 123);
+                assert_eq!(body["client_secret"], "test-client-secret");
+                match body["grant_type"].as_str().unwrap() {
+                    "authorization_code" => {
+                        assert_eq!(body["code"], "test-authorization-code");
+                        assert_eq!(body["redirect_uri"], "https://replays.example/auth/osu/callback");
+                        Json(json!({ "access_token": "initial-access", "refresh_token": "initial-refresh", "expires_in": 0 }))
+                    }
+                    "refresh_token" => {
+                        assert_eq!(body["refresh_token"], "initial-refresh");
+                        refreshes.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600 }))
+                    }
+                    grant_type => panic!("unexpected grant: {grant_type}"),
+                }
+            },
+        ))
+        .route("/api/v2/me", get_route(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer initial-access");
+            Json(json!({ "username": "Mock Operator" }))
+        }))
+        .route("/api/v2/scores/7781830404", get_route(mock_standard_score))
+        .route("/api/v2/scores/osu/42", get_route(mock_standard_score))
+        .route("/api/v2/scores/7781830404/download", get_route(mock_replay_download))
+        .route("/api/v2/scores/osu/42/download", get_route(mock_replay_download))
+        .route("/api/v2/scores/43", get_route(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer new-access");
+            Json(json!({ "ruleset_id": 1 }))
+        }))
+        .with_state(refreshes.clone());
+
+    let base = std::env::var("HANGAR_PORT_BASE").map_or(21080, |port| port.parse().unwrap());
+    let count = std::env::var("HANGAR_PORT_COUNT").map_or(20, |count| count.parse().unwrap());
+    let mut listener = None;
+    for port in base..base + count {
+        if let Ok(bound) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(bound);
+            break;
+        }
+    }
+    let listener = listener.expect("bind mock osu! server on a reserved port");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let mock_server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let dir = TempDir::new().unwrap();
+    let config = || {
+        let mut config = config(&dir);
+        config.osu = Some(crate::osu::Config {
+            id: 123,
+            secret: "test-client-secret".into(),
+            api_base: api_base.parse().unwrap(),
+            redirect_uri: "https://replays.example/auth/osu/callback".parse().unwrap(),
+            admin_token: Some("test-admin-token".into()),
+        });
+        config
+    };
+    let app = App::open(config()).unwrap();
+    let router = routes::router(app);
+    let response = post(
+        &router,
+        "/api/renders",
+        &[("replay_url", None, b"https://osu.ppy.sh/scores/7781830404")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let missing = json(response).await;
+    assert_eq!(missing["error"], "osu_api_not_configured");
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("/auth/osu/login")
+    );
+
+    let denied = get(&router, "/auth/osu/login?token=wrong").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let login = get(&router, "/auth/osu/login?token=test-admin-token").await;
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(login.headers()[header::REFERRER_POLICY], "no-referrer");
+    let location = login.headers()[header::LOCATION].to_str().unwrap();
+    assert!(location.contains("scope=public%20identify"));
+    let redirect = url::Url::parse(location).unwrap();
+    assert_eq!(redirect.path(), "/oauth/authorize");
+    let query: std::collections::HashMap<_, _> = redirect.query_pairs().collect();
+    assert_eq!(query["client_id"], "123");
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(
+        query["redirect_uri"],
+        "https://replays.example/auth/osu/callback"
+    );
+    let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Secure")
+    );
+    let cookie = cookie.split(';').next().unwrap();
+    let callback =
+        |state: &str| format!("/auth/osu/callback?code=test-authorization-code&state={state}");
+
+    let wrong_state = router
+        .clone()
+        .oneshot(
+            Request::get(callback("wrong"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_state.status(), StatusCode::BAD_REQUEST);
+    let callback_url = callback(&query["state"]);
+    assert_eq!(
+        get(&router, &callback_url).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let valid_callback = || {
+        Request::get(&callback_url)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let linked = router.clone().oneshot(valid_callback()).await.unwrap();
+    assert_eq!(linked.status(), StatusCode::OK);
+    assert_eq!(bytes(linked).await, "osu! account linked as Mock Operator");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(valid_callback())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    drop(router);
+
+    let token_path = config().data.join("osu_token.json");
+    let initial: Value = serde_json::from_slice(&std::fs::read(&token_path).unwrap()).unwrap();
+    assert_eq!(initial["refresh_token"], "initial-refresh");
+    let app = App::open(config()).unwrap();
+    let router = routes::router(app.clone());
+    let global = [(
+        "replay_url",
+        None,
+        b"https://osu.ppy.sh/scores/7781830404/download?x=3".as_slice(),
+    )];
+    let legacy = [("replay_url", None, b"osu.ppy.sh/scores/osu/42/".as_slice())];
+    let (global, legacy) = tokio::join!(
+        post(&router, "/api/renders", &global),
+        post(&router, "/api/renders", &legacy),
+    );
+    for response in [global, legacy] {
+        let status = response.status();
+        let body = json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let status = json(get(&router, body["status_url"].as_str().unwrap()).await).await;
+        assert_eq!(
+            status["replay"]["beatmap_md5"],
+            "78f28c0528a9cff8ffbd8618bd66f2a4"
+        );
+    }
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    let rotated: Value = serde_json::from_slice(&std::fs::read(&token_path).unwrap()).unwrap();
+    assert_eq!(rotated["access_token"], "new-access");
+    assert_eq!(rotated["refresh_token"], "new-refresh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for _ in 0..2 {
+        let (_, queued) = app.store.next().unwrap().unwrap();
+        assert_eq!(queued.beatmapset_id, Some(757410));
+    }
+    let wrong_mode = post(
+        &router,
+        "/api/renders",
+        &[("replay_url", None, b"https://osu.ppy.sh/scores/43")],
+    )
+    .await;
+    assert_eq!(wrong_mode.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(wrong_mode).await["error"], "not_osu_standard");
+
+    mock_server.abort();
+}
+
+async fn mock_standard_score(headers: axum::http::HeaderMap) -> axum::Json<Value> {
+    assert_eq!(headers[header::AUTHORIZATION], "Bearer new-access");
+    axum::Json(serde_json::json!({
+        "ruleset_id": 0,
+        "beatmap": { "checksum": "78f28c0528a9cff8ffbd8618bd66f2a4", "beatmapset_id": 757410 }
+    }))
+}
+
+async fn mock_replay_download(headers: axum::http::HeaderMap) -> &'static [u8] {
+    assert_eq!(headers[header::AUTHORIZATION], "Bearer new-access");
+    REPLAY
 }

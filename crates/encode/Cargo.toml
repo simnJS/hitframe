@@ -11,13 +11,13 @@ osu-skin.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true
+tempfile = "3"
 bytemuck = "1"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
 [dev-dependencies]
 hound = "3.5"
 serde_json.workspace = true
-tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["pipe"] }

@@ -1,32 +1,29 @@
-//! wgpu side: device, offscreen MSAA target, pipelines, per-frame encoding,
-//! the RGBA / YUV packing pass and the pipelined readback ring.
+//! wgpu side shared by every target: the device, the offscreen MSAA frame
+//! target, the pipelines and the per-frame encoding of the draw lists. A
+//! finished frame is then either copied into any texture view
+//! ([`crate::present`]: a browser canvas, a window, a test texture) or packed
+//! and read back for the video encoder ([`crate::readback`], native only).
+//!
+//! The draw path fits WebGL2 (`wgpu::Limits::downlevel_webgl2_defaults()`):
+//! instance vertex buffers (80-byte stride), one small uniform buffer, 2D and
+//! 2D-array textures (atlas pages of 2048 px; the background is clamped to the
+//! device's largest texture), a depth-stencil target, no compute shader and no
+//! storage buffer.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
-
-use anyhow::{Context, bail};
+use anyhow::bail;
 use image::RgbaImage;
 
-use crate::FrameFormat;
 use crate::frame::{BodySegment, DrawOp, FrameBuilder, SpriteInstance};
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
-const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+/// Frame target and textures. Not sRGB: like osu!stable, colours are blended
+/// as they are stored (gamma space); [`crate::present`] keeps that on sRGB
+/// views.
+pub(crate) const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Motion blur accumulation target.
-const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Vertices per body segment instance: tent (12) + cone (3 x 48).
 const BODY_VERTICES: u32 = 12 + 3 * 48;
-/// Frames in flight between submission and hand-off to the sink.
-const RING: usize = 6;
-
-const MAP_PENDING: u8 = 0;
-const MAP_OK: u8 = 1;
-const MAP_FAILED: u8 = 2;
-
-struct Slot {
-    buffer: wgpu::Buffer,
-    pending: Option<(Option<wgpu::SubmissionIndex>, Arc<AtomicU8>)>,
-}
 
 /// Adapter description, for logs and benchmarks.
 #[derive(Debug, Clone)]
@@ -37,82 +34,86 @@ pub struct GpuInfo {
     pub msaa_samples: u32,
 }
 
-pub struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+/// A device and what the renderer may use on it.
+pub(crate) struct Context {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
     pub info: GpuInfo,
-    width: u32,
-    height: u32,
+    /// The motion blur target ([`ACCUM_FORMAT`]) can be rendered to and
+    /// blended (not on every WebGL2 device).
+    pub accum_supported: bool,
+    /// Largest 2D texture side the device accepts.
+    pub max_texture: u32,
+}
+
+impl Context {
+    pub fn new(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Context {
+        let ai = adapter.get_info();
+        let features = |format| format_features(adapter, &device, format);
+        let (color, depth) = (features(COLOR_FORMAT), features(DEPTH_FORMAT));
+        let samples =
+            if color.flags.sample_count_supported(4) && depth.flags.sample_count_supported(4) {
+                4
+            } else {
+                1
+            };
+        let accum = features(ACCUM_FORMAT);
+        let accum_supported = accum.allowed_usages.contains(
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        ) && accum
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+        let max_texture = device.limits().max_texture_dimension_2d;
+        Context {
+            info: GpuInfo {
+                name: ai.name.clone(),
+                backend: format!("{:?}", ai.backend),
+                device_type: format!("{:?}", ai.device_type),
+                msaa_samples: samples,
+            },
+            device,
+            queue,
+            accum_supported,
+            max_texture,
+        }
+    }
+
+    pub fn samples(&self) -> u32 {
+        self.info.msaa_samples
+    }
+}
+
+/// What `device` allows for `format`, the way wgpu validates it: the
+/// adapter's own capabilities on downlevel backends (WebGL2, GL) or when the
+/// device asked for them, WebGPU's guaranteed set otherwise.
+fn format_features(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureFormatFeatures {
+    let adapter_specific = device
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        || !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+    if adapter_specific {
+        adapter.get_texture_format_features(format)
+    } else {
+        format.guaranteed_format_features(device.features())
+    }
+}
+
+/// Size-dependent render targets.
+struct Targets {
     msaa_view: Option<wgpu::TextureView>,
     resolved_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
-    sprite_pipeline: wgpu::RenderPipeline,
-    body_depth_pipeline: wgpu::RenderPipeline,
-    body_color_pipeline: wgpu::RenderPipeline,
-    reset_pipeline: wgpu::RenderPipeline,
-    /// Motion blur (more than one sub-frame per frame).
-    accum: Option<Accum>,
-    atlas_bind_group: wgpu::BindGroup,
-    background_bind_group: wgpu::BindGroup,
-    sprite_buffer: wgpu::Buffer,
-    segment_buffer: wgpu::Buffer,
-    yuv_pipeline: wgpu::ComputePipeline,
-    rgba_pipeline: wgpu::ComputePipeline,
-    convert_bind_group: wgpu::BindGroup,
-    convert_bind_group_rgba: wgpu::BindGroup,
-    out_buffer: wgpu::Buffer,
-    format: FrameFormat,
-    ring: Vec<Slot>,
-    ring_next: usize,
-    image_staging: Option<wgpu::Buffer>,
 }
 
-/// Motion blur: sub-frames are added, weighted, into a float target that
-/// the packing pass then reads.
-struct Accum {
-    view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
-}
-
-/// Textures uploaded once.
-pub struct Textures<'a> {
-    /// `levels[mip][layer]`, premultiplied, all layers the same size.
-    pub atlas_levels: Vec<Vec<RgbaImage>>,
-    /// Background, premultiplied (opaque).
-    pub background: Option<&'a RgbaImage>,
-}
-
-impl Gpu {
-    pub fn new(
-        width: u32,
-        height: u32,
-        format: FrameFormat,
-        subframes: u32,
-        textures: Textures,
-    ) -> anyhow::Result<Gpu> {
-        if width == 0 || height == 0 {
-            bail!("frame size must not be zero ({width}x{height})");
-        }
-        let (adapter, device, queue) = open_device(width, height)?;
-        let ai = adapter.get_info();
-
-        let fmt_features = adapter.get_texture_format_features(COLOR_FORMAT);
-        let depth_features = adapter.get_texture_format_features(DEPTH_FORMAT);
-        let samples = if fmt_features.flags.sample_count_supported(4)
-            && depth_features.flags.sample_count_supported(4)
-        {
-            4
-        } else {
-            1
-        };
-        let info = GpuInfo {
-            name: ai.name.clone(),
-            backend: format!("{:?}", ai.backend),
-            device_type: format!("{:?}", ai.device_type),
-            msaa_samples: samples,
-        };
-
+impl Targets {
+    fn new(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> Targets {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -160,30 +161,204 @@ impl Gpu {
                 texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
+        Targets {
+            msaa_view,
+            resolved_view,
+            depth_view,
+        }
+    }
+}
+
+pub(crate) struct Gpu {
+    pub ctx: Context,
+    width: u32,
+    height: u32,
+    targets: Targets,
+    globals_buffer: wgpu::Buffer,
+    sprite_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    sprite_pipeline: wgpu::RenderPipeline,
+    body_depth_pipeline: wgpu::RenderPipeline,
+    body_color_pipeline: wgpu::RenderPipeline,
+    reset_pipeline: wgpu::RenderPipeline,
+    /// Motion blur (more than one sub-frame per frame).
+    accum: Option<Accum>,
+    atlas_bind_group: wgpu::BindGroup,
+    background_bind_group: wgpu::BindGroup,
+    sprite_buffer: wgpu::Buffer,
+    segment_buffer: wgpu::Buffer,
+    /// Bumped whenever the frame targets are replaced (resize, motion blur
+    /// change): bind groups reading [`Gpu::output_view`] must be rebuilt.
+    targets_generation: u64,
+}
+
+/// Motion blur: sub-frames are added, weighted, into a float target that
+/// the packing pass then reads.
+struct Accum {
+    view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+}
+
+impl Accum {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        resolved_view: &wgpu::TextureView,
+        subframes: u32,
+    ) -> Accum {
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("motion-blur"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ACCUM_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+            })
+            .create_view(&Default::default());
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/accum.wgsl"));
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("motion-blur"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&(1.0 / subframes as f32).to_le_bytes());
+        let params = create_buffer_init(
+            device,
+            queue,
+            "motion-blur-weight",
+            &params,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("motion-blur"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(resolved_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("motion-blur"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("motion-blur"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: ACCUM_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: add,
+                        alpha: add,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Accum {
+            view,
+            pipeline,
+            bind_group,
+        }
+    }
+}
+
+/// Textures uploaded once.
+pub struct Textures<'a> {
+    /// `levels[mip][layer]`, premultiplied, all layers the same size.
+    pub atlas_levels: Vec<Vec<RgbaImage>>,
+    /// Background, premultiplied (opaque).
+    pub background: Option<&'a RgbaImage>,
+}
+
+impl Gpu {
+    /// Frame targets of `width` x `height`, `subframes` motion blur
+    /// sub-frames per frame (1 = none; the caller checks
+    /// [`Context::accum_supported`]).
+    pub fn new(
+        ctx: Context,
+        width: u32,
+        height: u32,
+        subframes: u32,
+        textures: Textures,
+    ) -> anyhow::Result<Gpu> {
+        if width == 0 || height == 0 {
+            bail!("frame size must not be zero ({width}x{height})");
+        }
+        check_size(&ctx, width, height)?;
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+        let samples = ctx.samples();
+        let targets = Targets::new(device, width, height, samples);
 
         // Globals uniform.
-        let mut globals = [0u8; 16];
-        globals[0..4].copy_from_slice(&(width as f32).to_le_bytes());
-        globals[4..8].copy_from_slice(&(height as f32).to_le_bytes());
         let globals_buffer = create_buffer_init(
-            &device,
-            &queue,
+            device,
+            queue,
             "globals",
-            &globals,
+            &globals(width, height),
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
 
-        // Atlas and background textures.
-        let atlas_view = upload_array(&device, &queue, "atlas", &textures.atlas_levels);
-        let bg_levels = match textures.background {
-            Some(bg) => vec![vec![bg.clone()]],
-            None => vec![vec![RgbaImage::from_pixel(
-                1,
-                1,
-                image::Rgba([0, 0, 0, 255]),
-            )]],
-        };
-        let bg_view = upload_array(&device, &queue, "background", &bg_levels);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -226,33 +401,9 @@ impl Gpu {
                 },
             ],
         });
-        let make_sprite_bg = |view: &wgpu::TextureView, label: &str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &sprite_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: globals_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            })
-        };
-        let atlas_bind_group = make_sprite_bg(&atlas_view, "atlas");
-        let background_bind_group = make_sprite_bg(&bg_view, "background");
 
         let sprite_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/sprite.wgsl"));
         let body_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/body.wgsl"));
-        let convert_shader =
-            device.create_shader_module(wgpu::include_wgsl!("shaders/convert.wgsl"));
 
         let sprite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sprites"),
@@ -436,257 +587,51 @@ impl Gpu {
         });
 
         let accum = (subframes > 1).then(|| {
-            let view = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("motion-blur"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: ACCUM_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
-                })
-                .create_view(&Default::default());
-            let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/accum.wgsl"));
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("motion-blur"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-            let mut params = [0u8; 16];
-            params[0..4].copy_from_slice(&(1.0 / subframes as f32).to_le_bytes());
-            let params = create_buffer_init(
-                &device,
-                &queue,
-                "motion-blur-weight",
-                &params,
-                wgpu::BufferUsages::UNIFORM,
-            );
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("motion-blur"),
-                layout: &bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&resolved_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: params.as_entire_binding(),
-                    },
-                ],
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("motion-blur"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            };
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("motion-blur"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ACCUM_FORMAT,
-                        blend: Some(wgpu::BlendState {
-                            color: add,
-                            alpha: add,
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            Accum {
-                view,
-                pipeline,
-                bind_group,
-            }
-        });
-
-        // Packing pass (reads the accumulation target under motion blur).
-        let format = match format {
-            FrameFormat::Yuv420p if width.is_multiple_of(2) && height.is_multiple_of(2) => {
-                FrameFormat::Yuv420p
-            }
-            _ => FrameFormat::Rgba,
-        };
-        let rgba_bytes = FrameFormat::Rgba.frame_bytes(width, height) as u64;
-        let convert_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("convert"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let out_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("packed-frame"),
-            size: rgba_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let params = |fmt: FrameFormat| {
-            let words = padded_bytes(fmt, width, height) / 4;
-            let mut b = [0u8; 16];
-            b[0..4].copy_from_slice(&width.to_le_bytes());
-            b[4..8].copy_from_slice(&height.to_le_bytes());
-            b[8..12].copy_from_slice(&(words as u32).to_le_bytes());
-            create_buffer_init(
-                &device,
-                &queue,
-                "convert-params",
-                &b,
-                wgpu::BufferUsages::UNIFORM,
+            Accum::new(
+                device,
+                queue,
+                width,
+                height,
+                &targets.resolved_view,
+                subframes,
             )
-        };
-        let rgba_params = params(FrameFormat::Rgba);
-        let yuv_params = params(FrameFormat::Yuv420p);
-        let make_convert_bg = |params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("convert"),
-                layout: &convert_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            accum.as_ref().map_or(&resolved_view, |a| &a.view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: out_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: params.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        let convert_bind_group = make_convert_bg(match format {
-            FrameFormat::Rgba => &rgba_params,
-            FrameFormat::Yuv420p => &yuv_params,
         });
-        let convert_bind_group_rgba = make_convert_bg(&rgba_params);
-        let convert_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("convert"),
-            bind_group_layouts: &[Some(&convert_bgl)],
-            immediate_size: 0,
-        });
-        let compute = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&convert_layout),
-                module: &convert_shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let yuv_pipeline = compute("yuv_main");
-        let rgba_pipeline = compute("rgba_main");
-
-        let staging_size = padded_bytes(format, width, height);
-        let ring = (0..RING)
-            .map(|i| Slot {
-                buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("readback-{i}")),
-                    size: staging_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                pending: None,
-            })
-            .collect();
 
         let sprite_buffer = instance_buffer(
-            &device,
+            device,
             "sprites",
             4096 * std::mem::size_of::<SpriteInstance>(),
         );
         let segment_buffer = instance_buffer(
-            &device,
+            device,
             "segments",
             4096 * std::mem::size_of::<BodySegment>(),
         );
 
+        let atlas_bind_group = sprite_bind_group(
+            &ctx,
+            &sprite_bgl,
+            &globals_buffer,
+            &sampler,
+            "atlas",
+            &textures.atlas_levels,
+        );
+        let background_bind_group = background_bind_group(
+            &ctx,
+            &sprite_bgl,
+            &globals_buffer,
+            &sampler,
+            textures.background,
+        );
+
         Ok(Gpu {
-            device,
-            queue,
-            info,
+            ctx,
             width,
             height,
-            msaa_view,
-            resolved_view,
-            depth_view,
+            targets,
+            globals_buffer,
+            sprite_bgl,
+            sampler,
             sprite_pipeline,
             body_depth_pipeline,
             body_color_pipeline,
@@ -696,40 +641,101 @@ impl Gpu {
             background_bind_group,
             sprite_buffer,
             segment_buffer,
-            yuv_pipeline,
-            rgba_pipeline,
-            convert_bind_group,
-            convert_bind_group_rgba,
-            out_buffer,
-            format,
-            ring,
-            ring_next: 0,
-            image_staging: None,
+            targets_generation: 0,
         })
     }
 
-    pub fn format(&self) -> FrameFormat {
-        self.format
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn targets_generation(&self) -> u64 {
+        self.targets_generation
+    }
+
+    /// The finished frame: the motion blur accumulation target, or the
+    /// resolved frame. Its texel values are the frame's 8-bit colours (in
+    /// gamma space) as `0.0..=1.0`.
+    pub fn output_view(&self) -> &wgpu::TextureView {
+        self.accum
+            .as_ref()
+            .map_or(&self.targets.resolved_view, |a| &a.view)
+    }
+
+    /// Replace the frame targets: new size and / or number of motion blur
+    /// sub-frames.
+    pub fn set_targets(&mut self, width: u32, height: u32, subframes: u32) -> anyhow::Result<()> {
+        if width == 0 || height == 0 {
+            bail!("frame size must not be zero ({width}x{height})");
+        }
+        check_size(&self.ctx, width, height)?;
+        let (device, queue) = (&self.ctx.device, &self.ctx.queue);
+        if (width, height) != (self.width, self.height) {
+            self.targets = Targets::new(device, width, height, self.ctx.samples());
+            queue.write_buffer(&self.globals_buffer, 0, &globals(width, height));
+            self.width = width;
+            self.height = height;
+        }
+        self.accum = (subframes > 1).then(|| {
+            Accum::new(
+                device,
+                queue,
+                width,
+                height,
+                &self.targets.resolved_view,
+                subframes,
+            )
+        });
+        self.targets_generation += 1;
+        Ok(())
+    }
+
+    /// Upload a new atlas (`levels[mip][layer]`, premultiplied).
+    pub fn set_atlas(&mut self, levels: &[Vec<RgbaImage>]) {
+        self.atlas_bind_group = sprite_bind_group(
+            &self.ctx,
+            &self.sprite_bgl,
+            &self.globals_buffer,
+            &self.sampler,
+            "atlas",
+            levels,
+        );
+    }
+
+    /// Upload a new background (premultiplied, opaque), or none (black).
+    pub fn set_background(&mut self, background: Option<&RgbaImage>) {
+        self.background_bind_group = background_bind_group(
+            &self.ctx,
+            &self.sprite_bgl,
+            &self.globals_buffer,
+            &self.sampler,
+            background,
+        );
     }
 
     /// Upload the instances of an output frame's sub-frames (one, or more
     /// under motion blur) and record their render passes; sub-frames are
-    /// accumulated when there are several.
-    fn encode_render(&mut self, frames: &[FrameBuilder]) -> wgpu::CommandEncoder {
+    /// accumulated when there are several. The frame ends up in
+    /// [`Gpu::output_view`].
+    pub fn encode_render(&mut self, frames: &[FrameBuilder]) -> wgpu::CommandEncoder {
         let sprite_size = std::mem::size_of::<SpriteInstance>();
         let segment_size = std::mem::size_of::<BodySegment>();
         let sprites: usize = frames.iter().map(|f| f.sprites.len()).sum();
         let segments: usize = frames.iter().map(|f| f.segments.len()).sum();
         if (sprites * sprite_size) as u64 > self.sprite_buffer.size() {
             self.sprite_buffer = instance_buffer(
-                &self.device,
+                &self.ctx.device,
                 "sprites",
                 (sprites * sprite_size).next_power_of_two(),
             );
         }
         if (segments * segment_size) as u64 > self.segment_buffer.size() {
             self.segment_buffer = instance_buffer(
-                &self.device,
+                &self.ctx.device,
                 "segments",
                 (segments * segment_size).next_power_of_two(),
             );
@@ -743,11 +749,13 @@ impl Gpu {
             let sprite_bytes: &[u8] = bytemuck::cast_slice(&frame.sprites);
             let segment_bytes: &[u8] = bytemuck::cast_slice(&frame.segments);
             if !sprite_bytes.is_empty() {
-                self.queue
+                self.ctx
+                    .queue
                     .write_buffer(&self.sprite_buffer, sprite_at, sprite_bytes);
             }
             if !segment_bytes.is_empty() {
-                self.queue
+                self.ctx
+                    .queue
                     .write_buffer(&self.segment_buffer, segment_at, segment_bytes);
             }
             sprite_at += sprite_bytes.len() as u64;
@@ -755,6 +763,7 @@ impl Gpu {
         }
 
         let mut encoder = self
+            .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         for (k, frame) in frames.iter().enumerate() {
@@ -798,9 +807,10 @@ impl Gpu {
         sprite_at: u64,
         segment_at: u64,
     ) {
-        let (view, resolve_target, store) = match &self.msaa_view {
-            Some(msaa) => (msaa, Some(&self.resolved_view), wgpu::StoreOp::Discard),
-            None => (&self.resolved_view, None, wgpu::StoreOp::Store),
+        let t = &self.targets;
+        let (view, resolve_target, store) = match &t.msaa_view {
+            Some(msaa) => (msaa, Some(&t.resolved_view), wgpu::StoreOp::Discard),
+            None => (&t.resolved_view, None, wgpu::StoreOp::Store),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
@@ -814,7 +824,7 @@ impl Gpu {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
+                view: &t.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
@@ -869,140 +879,80 @@ impl Gpu {
             }
         }
     }
+}
 
-    fn encode_convert(&self, encoder: &mut wgpu::CommandEncoder, format: FrameFormat) {
-        let (pipeline, bind_group) = match (format, self.format) {
-            (FrameFormat::Yuv420p, _) => (&self.yuv_pipeline, &self.convert_bind_group),
-            (FrameFormat::Rgba, FrameFormat::Rgba) => {
-                (&self.rgba_pipeline, &self.convert_bind_group)
-            }
-            (FrameFormat::Rgba, FrameFormat::Yuv420p) => {
-                (&self.rgba_pipeline, &self.convert_bind_group_rgba)
-            }
-        };
-        let words = padded_bytes(format, self.width, self.height) / 4;
-        let groups = words.div_ceil(256) as u32;
-        let gx = groups.min(32768);
-        let gy = groups.div_ceil(gx);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pack"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(gx, gy, 1);
+/// Fail on frames larger than the device's textures.
+fn check_size(ctx: &Context, width: u32, height: u32) -> anyhow::Result<()> {
+    if width > ctx.max_texture || height > ctx.max_texture {
+        bail!(
+            "frame size {width}x{height} exceeds the GPU's largest texture ({} px, {})",
+            ctx.max_texture,
+            ctx.info.name
+        );
     }
+    Ok(())
+}
 
-    /// Submit a frame into the ring. If the ring slot is still holding an
-    /// older frame, that frame is handed to `sink` first. Frames reach the
-    /// sink in submission order.
-    pub fn submit(
-        &mut self,
-        frame: &[FrameBuilder],
-        sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let slot = self.ring_next;
-        self.ring_next = (self.ring_next + 1) % RING;
-        self.drain_slot(slot, sink)?;
+/// The globals uniform: frame size.
+fn globals(width: u32, height: u32) -> [u8; 16] {
+    let mut globals = [0u8; 16];
+    globals[0..4].copy_from_slice(&(width as f32).to_le_bytes());
+    globals[4..8].copy_from_slice(&(height as f32).to_le_bytes());
+    globals
+}
 
-        let mut encoder = self.encode_render(frame);
-        self.encode_convert(&mut encoder, self.format);
-        let bytes = padded_bytes(self.format, self.width, self.height);
-        encoder.copy_buffer_to_buffer(&self.out_buffer, 0, &self.ring[slot].buffer, 0, bytes);
-        let index = self.queue.submit(Some(encoder.finish()));
-        let state = Arc::new(AtomicU8::new(MAP_PENDING));
-        let s = state.clone();
-        self.ring[slot]
-            .buffer
-            .map_async(wgpu::MapMode::Read, .., move |r| {
-                s.store(
-                    if r.is_ok() { MAP_OK } else { MAP_FAILED },
-                    Ordering::Release,
-                );
-            });
-        self.ring[slot].pending = Some((index, state));
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        Ok(())
-    }
+/// Bind group of the sprite pipelines over a 2D array texture holding
+/// `levels[mip][layer]`.
+fn sprite_bind_group(
+    ctx: &Context,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    label: &str,
+    levels: &[Vec<RgbaImage>],
+) -> wgpu::BindGroup {
+    let view = upload_array(&ctx.device, &ctx.queue, label, levels);
+    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
 
-    /// Hand every frame still in flight to `sink`, oldest first.
-    pub fn flush(
-        &mut self,
-        sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        for k in 0..RING {
-            let slot = (self.ring_next + k) % RING;
-            self.drain_slot(slot, sink)?;
+/// Bind group of the background: the image (downscaled when larger than the
+/// device's textures), or one black texel.
+fn background_bind_group(
+    ctx: &Context,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    background: Option<&RgbaImage>,
+) -> wgpu::BindGroup {
+    let max = ctx.max_texture;
+    let level = match background {
+        Some(bg) if bg.width() > max || bg.height() > max => {
+            let k = max as f32 / bg.width().max(bg.height()) as f32;
+            let w = ((bg.width() as f32 * k) as u32).clamp(1, max);
+            let h = ((bg.height() as f32 * k) as u32).clamp(1, max);
+            image::imageops::resize(bg, w, h, image::imageops::FilterType::Triangle)
         }
-        Ok(())
-    }
-
-    /// Forget frames in flight (after an error).
-    pub fn abandon(&mut self) {
-        for k in 0..RING {
-            if let Some((index, state)) = self.ring[k].pending.take() {
-                let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: index,
-                    timeout: None,
-                });
-                if state.load(Ordering::Acquire) == MAP_OK {
-                    self.ring[k].buffer.unmap();
-                }
-            }
-        }
-        self.ring_next = 0;
-    }
-
-    fn drain_slot(
-        &mut self,
-        slot: usize,
-        sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let Some((index, state)) = self.ring[slot].pending.take() else {
-            return Ok(());
-        };
-        wait_mapped(&self.device, index, &state)?;
-        let len = self.format.frame_bytes(self.width, self.height) as u64;
-        let result = {
-            let view = self.ring[slot].buffer.get_mapped_range(..)?;
-            sink(&view[..len as usize])
-        };
-        self.ring[slot].buffer.unmap();
-        result
-    }
-
-    /// Render a frame and read it back as an RGBA image (synchronous).
-    pub fn render_image(&mut self, frame: &[FrameBuilder]) -> anyhow::Result<RgbaImage> {
-        let bytes = padded_bytes(FrameFormat::Rgba, self.width, self.height);
-        if self.image_staging.is_none() {
-            self.image_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("image-readback"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        let mut encoder = self.encode_render(frame);
-        self.encode_convert(&mut encoder, FrameFormat::Rgba);
-        let staging = self.image_staging.as_ref().unwrap();
-        encoder.copy_buffer_to_buffer(&self.out_buffer, 0, staging, 0, bytes);
-        let index = self.queue.submit(Some(encoder.finish()));
-        let state = Arc::new(AtomicU8::new(MAP_PENDING));
-        let s = state.clone();
-        staging.map_async(wgpu::MapMode::Read, .., move |r| {
-            s.store(
-                if r.is_ok() { MAP_OK } else { MAP_FAILED },
-                Ordering::Release,
-            );
-        });
-        wait_mapped(&self.device, index, &state)?;
-        let data = {
-            let view = staging.get_mapped_range(..)?;
-            view[..(self.width * self.height * 4) as usize].to_vec()
-        };
-        staging.unmap();
-        RgbaImage::from_raw(self.width, self.height, data).context("frame buffer size")
-    }
+        Some(bg) => bg.clone(),
+        None => RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255])),
+    };
+    sprite_bind_group(ctx, layout, globals, sampler, "background", &[vec![level]])
 }
 
 /// The process's wgpu instance and its adapters, best first: hardware before
@@ -1021,7 +971,12 @@ impl Gpu {
 /// vkSetDebugUtilsObjectNameEXT), in chunked renders and in the renderer's own
 /// parallel tests alike. `wgpu::InstanceFlags::from_build_config()` would turn
 /// it on in every debug build where the layer is installed.
+///
+/// Native only: the browser has one device per page, found asynchronously
+/// (see `CanvasRenderer`).
+#[cfg(not(target_arch = "wasm32"))]
 fn adapters() -> &'static [wgpu::Adapter] {
+    use std::sync::OnceLock;
     static ADAPTERS: OnceLock<(wgpu::Instance, Vec<wgpu::Adapter>)> = OnceLock::new();
     let (_instance, adapters) = ADAPTERS.get_or_init(|| {
         let backends =
@@ -1055,10 +1010,8 @@ fn adapters() -> &'static [wgpu::Adapter] {
 }
 
 /// Open a device on the best adapter that works (see [`adapters`]).
-fn open_device(
-    width: u32,
-    height: u32,
-) -> anyhow::Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_device(width: u32, height: u32) -> anyhow::Result<Context> {
     let mut tried = Vec::new();
     for adapter in adapters() {
         let info = adapter.get_info();
@@ -1077,7 +1030,7 @@ fn open_device(
             memory_hints: wgpu::MemoryHints::Performance,
             ..Default::default()
         })) {
-            Ok((device, queue)) => return Ok((adapter.clone(), device, queue)),
+            Ok((device, queue)) => return Ok(Context::new(adapter, device, queue)),
             Err(e) => tried.push(format!("{} ({:?}): {e}", info.name, info.backend)),
         }
     }
@@ -1090,29 +1043,15 @@ fn open_device(
     )
 }
 
-fn wait_mapped(
-    device: &wgpu::Device,
-    index: Option<wgpu::SubmissionIndex>,
-    state: &AtomicU8,
-) -> anyhow::Result<()> {
-    loop {
-        match state.load(Ordering::Acquire) {
-            MAP_OK => return Ok(()),
-            MAP_FAILED => bail!("mapping the readback buffer failed"),
-            _ => {}
-        }
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: index.clone(),
-                timeout: None,
-            })
-            .context("waiting for the GPU")?;
-    }
-}
-
-/// Output size rounded up to whole u32 words.
-fn padded_bytes(format: FrameFormat, width: u32, height: u32) -> u64 {
-    (format.frame_bytes(width, height) as u64).div_ceil(4) * 4
+/// Native only: the adapters of the process's one wgpu instance (the one
+/// every `Renderer` uses; validation off unless `WGPU_VALIDATION=1`), best
+/// first: hardware before software, native APIs before GL, narrowed by
+/// `WGPU_ADAPTER_NAME` / `WGPU_BACKEND`. For callers that open their own
+/// device (e.g. with WebGL2's limits) for `SceneRenderer::from_device`,
+/// without a second instance.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_adapters() -> &'static [wgpu::Adapter] {
+    adapters()
 }
 
 fn instance_buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
@@ -1124,7 +1063,7 @@ fn instance_buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buf
     })
 }
 
-fn create_buffer_init(
+pub(crate) fn create_buffer_init(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,

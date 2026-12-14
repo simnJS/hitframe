@@ -1,21 +1,115 @@
-//! Headless GPU renderer: draws a [`Simulation`] with a [`Skin`] at any map
-//! time and streams the frames to a sink (the video encoder).
+//! GPU renderer of a simulated osu!standard play: draws a [`Simulation`]
+//! with a [`Skin`] at any map time into video frames streamed to a sink (the
+//! encoder, native) or into any wgpu texture view, a browser canvas included
+//! (wasm32: WebGPU, WebGL2 fallback).
 //!
 //! # Contract
-//! [`RenderSettings`], [`FrameFormat`] and [`Renderer`]'s public methods are
+//! [`RenderSettings`], [`FrameFormat`] and `Renderer`'s public methods are
 //! used by `osu-pipeline` and (settings, through serde) by the web server,
-//! developed in parallel: add freely, avoid renaming or removing.
+//! developed in parallel: add freely, avoid renaming or removing. The browser
+//! player builds on [`SceneRenderer`] and `CanvasRenderer`, same rule.
+//!
+//! # Three entry points, one core
+//! - [`SceneRenderer`], the core: draws the frame at a map time into any
+//!   `wgpu::TextureView` of any colour format
+//!   ([`SceneRenderer::render_to_view`]); settings, skin, background and size
+//!   change live. Built from the caller's device
+//!   ([`SceneRenderer::from_device`], async).
+//! - `Renderer` (native only): the core on a headless device plus the
+//!   packing (RGBA / YUV 4:2:0) and pipelined readback of the frames, for the
+//!   video. `new` / `render` / `render_image` are unchanged; it can also
+//!   `render_to_view`.
+//! - `CanvasRenderer` (wasm32, feature `webgpu` and / or `webgl`): the core
+//!   on an `HtmlCanvasElement` or `OffscreenCanvas`.
+//!
+//! The same passes and shaders draw every frame, so the browser shows what
+//! the MP4 shows: `tests/view.rs` checks that views of `Bgra8Unorm` /
+//! `Rgba8Unorm` (the canvas formats) get the video frame's very bytes, sRGB
+//! formats within 1 (decoded, then encoded back by the hardware), also on a
+//! device limited to WebGL2's limits and on wgpu's GL backend.
+//!
+//! # In the browser (wasm32)
+//! Build (from the workspace root; the player crate enables the same features
+//! of this crate through its own):
+//! ```text
+//! cargo build -p osu-renderer --target wasm32-unknown-unknown --features webgpu
+//! cargo build -p osu-renderer --target wasm32-unknown-unknown --features webgl
+//! cargo build -p osu-renderer --target wasm32-unknown-unknown --features webgpu,webgl
+//! ```
+//! On wasm32, wgpu is built without its native backends; `webgpu` adds the
+//! browser's WebGPU (small: no shader compiler), `webgl` wgpu's GLES backend
+//! over WebGL2 (wgpu-core and naga's GLSL output: about +0.5 MiB Brotli). One
+//! bundle per backend, picked by feature detection in JS, keeps WebGPU users'
+//! download small (see `docs/perf/instant-playback.md`).
+//!
+//! The player's flow (inside a `#[wasm_bindgen] async fn`, or
+//! `wasm_bindgen_futures::spawn_local`):
+//! ```ignore
+//! use osu_renderer::{CanvasRenderer, RenderSettings, wgpu};
+//! // Set canvas.width / height first (CSS size x devicePixelRatio): the
+//! // frame size is the canvas's drawing buffer.
+//! let mut player = CanvasRenderer::new(
+//!     canvas,                                           // web_sys::HtmlCanvasElement
+//!     wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL, // WebGPU, else WebGL2
+//!     sim,                                              // Arc<osu_sim::Simulation>
+//!     skin,                                             // Arc<osu_skin::Skin>
+//!     background,                                       // Option<RgbaImage>, straight alpha
+//!     settings,                                         // RenderSettings (width/height ignored)
+//! )
+//! .await?;
+//! // Every requestAnimationFrame: the frame at a map time (ms), presented.
+//! player.draw(audio_current_time_s * 1000.0)?;
+//! // The canvas was resized (debounce: a new height rebuilds the atlas):
+//! player.resize(new_width, new_height)?;
+//! // A settings toggle, a skin or background change, live:
+//! let mut s = player.renderer().settings().clone();
+//! s.cursor_trail = false;
+//! player.set_settings(s)?;
+//! player.set_skin(other_skin);
+//! player.set_background(None);
+//! ```
+//! [`SceneRenderer::from_device`] + [`SceneRenderer::render_to_view`] do the
+//! same on a device and views the caller manages (its own surface, an
+//! offscreen texture). Good to know:
+//! - Map time is the beatmap's clock: under DT / HT, `<audio>.currentTime`
+//!   is map time too. The results screen, when `results_screen_s > 0`, is at
+//!   the map times [`SceneRenderer::results_screen`] gives; frames are drawn
+//!   at any time in any order (no state between frames).
+//! - Setup errors are returned (wgpu error scopes); while drawing, wgpu
+//!   errors go to the device's uncaptured error handler, which panics by
+//!   default: set one (`renderer().device().on_uncaptured_error(..)`).
+//! - Setup cost: the atlas (the skin's textures and the HUD text, on the CPU)
+//!   and the shaders (on WebGL2, naga translates them to GLSL). Live changes
+//!   redo only what they need ([`SceneRenderer::set_settings`]): the atlas
+//!   for the HUD scale, the frame height, the player name or the cursor's
+//!   skin; the background for the size, blur or parallax; the rest is
+//!   cheap.
+//! - The background as given is kept (about 8 MB at 1080p) to prepare it
+//!   again after a resize.
+//! - Nothing blocks, spawns threads or reads `std::time::Instant` on wasm32;
+//!   the renderers are not `Send` there (WebGPU handles are not).
+//! - WebGL2: the draw path fits `wgpu::Limits::downlevel_webgl2_defaults()`
+//!   (no compute shader, no storage buffer; atlas pages of 2048 px; the
+//!   background and the frame are clamped to the device's largest texture).
+//!   Motion blur needs a blendable float colour buffer
+//!   (`EXT_color_buffer_float`); without it `motion_blur` falls back to 1
+//!   ([`SceneRenderer::motion_blur_supported`]). The YUV packing and the
+//!   readback are native only. Everything else draws as on WebGPU and
+//!   natively.
 //!
 //! # How it draws
-//! Everything is drawn on the GPU (wgpu, headless) into a 4x MSAA target:
-//! skin elements and glyphs live in one mipmapped texture-array atlas, so a
-//! frame is a handful of instanced draws; slider bodies use a depth prepass
-//! and a write-once stencil so overlaps never blend twice. A compute pass
-//! packs the frame into RGBA or YUV 4:2:0 (BT.709 limited), copied into a
-//! ring of staging buffers mapped asynchronously while later frames render.
-//! With motion blur, each output frame is several sub-frames, rendered at
-//! evenly spaced times over the frame interval and added into a float
-//! accumulation target that the packing pass reads.
+//! Everything is drawn on the GPU (wgpu) into a 4x MSAA target: skin
+//! elements and glyphs live in one mipmapped texture-array atlas, so a frame
+//! is a handful of instanced draws; slider bodies use a depth prepass and a
+//! write-once stencil so overlaps never blend twice. Colours are blended as
+//! stored (gamma space, like osu!stable) in an `Rgba8Unorm` target. With
+//! motion blur, each output frame is several sub-frames, rendered at evenly
+//! spaced times over the frame interval and added into a float accumulation
+//! target. Then either a full-screen pass copies the frame into the caller's
+//! view (any format: sRGB ones get it decoded so the stored bytes are the
+//! frame's), or (native video) a compute pass packs it into RGBA or YUV
+//! 4:2:0 (BT.709 limited), copied into a ring of staging buffers mapped
+//! asynchronously while later frames render.
 //! Layout follows osu!stable (see [`layout`]).
 
 use std::sync::Arc;
@@ -30,11 +124,23 @@ pub mod demo;
 mod frame;
 mod gpu;
 pub mod layout;
+mod present;
+#[cfg(not(target_arch = "wasm32"))]
+mod readback;
 mod scene;
 mod text;
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgl")))]
+mod web;
 
 pub use gpu::GpuInfo;
+#[cfg(not(target_arch = "wasm32"))]
+pub use gpu::native_adapters;
 pub use layout::Layout;
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgl")))]
+pub use web::CanvasRenderer;
+/// The wgpu this crate draws with (version 31), for callers that bring their
+/// own device or surface.
+pub use wgpu;
 
 /// What the HUD shows. Every element is free and on by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,103 +384,343 @@ impl RenderSettings {
     }
 }
 
-/// Headless renderer of one play.
-pub struct Renderer {
+/// GPU handles to draw with, from the caller (the browser player's own
+/// device, a window's) for [`SceneRenderer::from_device`].
+pub struct WgpuContext {
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+/// What the atlas was built for: it is rebuilt only when this changes.
+#[derive(Debug, Clone, PartialEq)]
+struct AtlasKey {
+    skin: usize,
+    hud_scale: u32,
+    extra_chars: String,
+    builtin_cursor: bool,
+}
+
+/// What the uploaded background was prepared for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BackgroundKey {
+    width: u32,
+    height: u32,
+    blur: u32,
+}
+
+/// The renderer's core, for any target: draws a play at any map time into a
+/// texture view of any colour format ([`SceneRenderer::render_to_view`]): a
+/// browser canvas, a window, a texture. Settings, skin, background and size
+/// can change between frames. The native video path (`Renderer`, not on
+/// wasm32) is this core plus the packing and readback of the frames.
+///
+/// Not `Send` on wasm32 (WebGPU handles are not); on native it is.
+pub struct SceneRenderer {
     gpu: gpu::Gpu,
+    /// Copy into the caller's views, set up on first use.
+    present: Option<present::Present>,
     scene: scene::Scene,
     /// One draw list per motion blur sub-frame.
     frames: Vec<frame::FrameBuilder>,
     /// Map time between two motion blur sub-frames.
     subframe_ms: f64,
+    sim: Arc<Simulation>,
+    skin: Arc<Skin>,
+    /// The settings in effect (clamped; see [`SceneRenderer::settings`]).
+    settings: RenderSettings,
+    /// The skin's elements in the atlas; each scene gets a copy.
+    assets: assets::Assets,
+    atlas_key: AtlasKey,
+    /// The background as given (straight alpha, full size), to prepare it
+    /// again for another frame size or blur. The native `Renderer` never
+    /// does and drops it.
+    background: Option<RgbaImage>,
+    /// Size of the background as given.
+    background_size: Option<glam::Vec2>,
+    background_key: Option<BackgroundKey>,
 }
 
-impl Renderer {
-    /// Set up the GPU (any adapter wgpu finds, software included) and upload
-    /// the skin's textures and the background. Out-of-range settings are
-    /// clamped ([`RenderSettings::clamped`]).
-    pub fn new(
-        sim: Arc<Simulation>,
-        skin: Arc<Skin>,
-        background: Option<RgbaImage>,
-        settings: RenderSettings,
-    ) -> anyhow::Result<Renderer> {
-        if settings.width == 0 || settings.height == 0 {
-            anyhow::bail!(
-                "frame size must not be zero ({}x{})",
-                settings.width,
-                settings.height
-            );
+impl SceneRenderer {
+    /// Set up the renderer on `ctx`'s device from its prepared inputs:
+    /// upload the skin's textures and the background, build the pipelines.
+    fn build(ctx: gpu::Context, p: Prepared) -> anyhow::Result<SceneRenderer> {
+        let mut settings = p.settings;
+        if !ctx.accum_supported {
+            settings.motion_blur = 1;
         }
-        let settings = settings.clamped();
-        let layout = Layout::scaled(
-            settings.width,
-            settings.height,
-            settings.playfield_scale,
-            settings.hud_scale,
-        );
-        let mut atlas = atlas::AtlasBuilder::new();
-        let extra = scene::Scene::extra_chars(&sim, &settings);
-        let assets = assets::Assets::load(
-            &skin,
-            &mut atlas,
-            layout.hud_scale,
-            &extra,
-            !settings.skin_cursor,
-        );
-        let background = background.filter(|b| b.width() > 0 && b.height() > 0);
-        let background_size = background
-            .as_ref()
-            .map(|b| glam::Vec2::new(b.width() as f32, b.height() as f32));
-        // Parallax moves a slightly enlarged background: keep the pixels it needs.
-        let cover = if settings.background_parallax {
-            1.0 + 2.0 * scene::PARALLAX
-        } else {
-            1.0
-        };
-        let background = background.map(|b| {
-            prepare_background(
-                b,
-                (settings.width as f32 * cover) as u32,
-                (settings.height as f32 * cover) as u32,
-                settings.background_blur,
-            )
-        });
         let samples = settings.motion_blur;
         let gpu = gpu::Gpu::new(
+            ctx,
             settings.width,
             settings.height,
-            settings.frame_format,
             samples,
             gpu::Textures {
-                atlas_levels: atlas.into_mips(),
-                background: background.as_ref(),
+                atlas_levels: p.atlas_levels,
+                background: p.prepared_background.as_ref(),
             },
         )?;
-        let clock = if sim.difficulty.clock_rate > 0.0 {
-            sim.difficulty.clock_rate
-        } else {
-            1.0
-        };
-        let subframe_ms = 1000.0 / settings.fps as f64 * clock / samples as f64;
-        let scene = scene::Scene::new(sim, settings, layout, assets, background_size);
-        Ok(Renderer {
+        let scene = scene::Scene::new(
+            p.sim.clone(),
+            settings.clone(),
+            p.layout,
+            p.assets.clone(),
+            p.background_size,
+        );
+        Ok(SceneRenderer {
             gpu,
+            present: None,
             scene,
             frames: (0..samples)
                 .map(|_| frame::FrameBuilder::default())
                 .collect(),
-            subframe_ms,
+            subframe_ms: subframe_ms(&p.sim, &settings),
+            sim: p.sim,
+            skin: p.skin,
+            settings,
+            assets: p.assets,
+            atlas_key: p.atlas_key,
+            background: p.background,
+            background_size: p.background_size,
+            background_key: p.background_key,
         })
     }
 
-    /// Layout of the frames passed to the sink.
-    pub fn frame_format(&self) -> FrameFormat {
-        self.gpu.format()
+    /// Set up the renderer on the caller's device (async: the browser has
+    /// no blocking wait). `target_format` is the format of the views it
+    /// will mostly draw into (e.g. the canvas surface's); its pipeline is
+    /// built now, others on first use. `settings.width` / `height` are the
+    /// frame size ([`SceneRenderer::resize`] changes it); out-of-range
+    /// settings are clamped. Errors the device reports while setting up
+    /// (validation, out of memory, a shader the WebGL2 driver rejects) are
+    /// returned, not sent to the device's uncaptured error handler.
+    pub async fn from_device(
+        gpu: WgpuContext,
+        target_format: wgpu::TextureFormat,
+        sim: Arc<Simulation>,
+        skin: Arc<Skin>,
+        background: Option<RgbaImage>,
+        settings: RenderSettings,
+    ) -> anyhow::Result<SceneRenderer> {
+        let WgpuContext {
+            adapter,
+            device,
+            queue,
+        } = gpu;
+        let scopes = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::Internal,
+        ]
+        .map(|f| device.push_error_scope(f));
+        let ctx = gpu::Context::new(&adapter, device, queue);
+        let result = Prepared::new(sim, skin, background, settings, true)
+            .and_then(|p| Self::build(ctx, p))
+            .map(|mut r| {
+                r.ensure_present();
+                let present = r.present.as_mut().expect("set up above");
+                present.prepare(&r.gpu.ctx.device, target_format);
+                r
+            });
+        let mut errors = Vec::new();
+        for scope in scopes.into_iter().rev() {
+            if let Some(e) = scope.pop().await {
+                errors.push(e.to_string());
+            }
+        }
+        let renderer = result?;
+        if !errors.is_empty() {
+            anyhow::bail!("setting up the GPU renderer failed: {}", errors.join("; "));
+        }
+        Ok(renderer)
+    }
+
+    fn ensure_present(&mut self) {
+        if self.present.is_none() {
+            let ctx = &self.gpu.ctx;
+            self.present = Some(present::Present::new(&ctx.device, &ctx.queue));
+        }
+    }
+
+    /// Fill the sub-frame draw lists for an output frame at `t`: with motion
+    /// blur, sub-frames are evenly spaced over the frame interval ending at
+    /// `t`.
+    fn build_frames(&mut self, t: f64) {
+        let n = self.frames.len();
+        for (k, fb) in self.frames.iter_mut().enumerate() {
+            let sub = t - (n - 1 - k) as f64 * self.subframe_ms;
+            self.scene.build(sub, fb);
+        }
+    }
+
+    /// Draw the frame at `map_time_ms` (map time, ms) into `view` and submit
+    /// it. The view's format is its texture's (`view.texture().format()`);
+    /// use [`SceneRenderer::render_to_view_as`] for a view that reinterprets
+    /// it. Colours are the video's on any format: bytes identical on
+    /// `Rgba8Unorm` / `Bgra8Unorm` (the browser canvas formats), decoded on
+    /// sRGB formats so that the stored bytes are again the video's. A view
+    /// of another size than the frame's gets the frame stretched (nearest
+    /// texel). Output is opaque. GPU errors go to the device's error handler.
+    pub fn render_to_view(&mut self, view: &wgpu::TextureView, map_time_ms: f64) {
+        let format = view.texture().format();
+        self.render_to_view_as(view, format, map_time_ms);
+    }
+
+    /// [`SceneRenderer::render_to_view`] into a view of `format`.
+    pub fn render_to_view_as(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        map_time_ms: f64,
+    ) {
+        self.build_frames(map_time_ms);
+        let mut encoder = self.gpu.encode_render(&self.frames);
+        let size = view.texture().size();
+        self.ensure_present();
+        let present = self.present.as_mut().expect("set up above");
+        present.encode(
+            &self.gpu,
+            &mut encoder,
+            view,
+            format,
+            (size.width, size.height),
+        );
+        self.gpu.ctx.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Change the frame size (the canvas was resized). Costs a new atlas when
+    /// the height changes (HUD text is rasterised for it): debounce live
+    /// resizes. Fails when larger than the device's textures
+    /// ([`SceneRenderer::max_frame_size`]).
+    pub fn resize(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+        self.set_settings(RenderSettings {
+            width,
+            height,
+            ..self.settings.clone()
+        })
+    }
+
+    /// Change any setting between two frames (`width` / `height` included).
+    /// Only what the change needs is redone: the atlas when the HUD scale,
+    /// the cursor's skin or the player name changes, the background when the
+    /// size, blur or parallax changes, the frame targets when the size or
+    /// motion blur changes; the scene (cheap) always. Out-of-range values are
+    /// clamped; `frame_format` is ignored (video readback only).
+    pub fn set_settings(&mut self, settings: RenderSettings) -> anyhow::Result<()> {
+        let settings = effective_settings(settings, &self.gpu.ctx);
+        check_frame_size(&settings)?;
+        let max = self.gpu.ctx.max_texture;
+        if settings.width > max || settings.height > max {
+            anyhow::bail!(
+                "frame size {}x{} exceeds the GPU's largest texture ({max} px)",
+                settings.width,
+                settings.height
+            );
+        }
+        let layout = layout_of(&settings);
+        let key = AtlasKey::of(&self.skin, &self.sim, &settings, &layout);
+        if key != self.atlas_key {
+            let (assets, levels, key) = load_atlas(&self.skin, &self.sim, &settings, &layout);
+            self.gpu.set_atlas(&levels);
+            self.assets = assets;
+            self.atlas_key = key;
+        }
+        if (settings.width, settings.height) != (self.gpu.width(), self.gpu.height())
+            || settings.motion_blur != self.settings.motion_blur
+        {
+            self.gpu
+                .set_targets(settings.width, settings.height, settings.motion_blur)?;
+        }
+        let key = BackgroundKey::of(&settings);
+        if let Some(bg) = &self.background
+            && self.background_key != Some(key)
+        {
+            let prepared =
+                prepare_background(bg.clone(), key.width, key.height, settings.background_blur);
+            self.gpu.set_background(Some(&prepared));
+            self.background_key = Some(key);
+        }
+        self.frames
+            .resize_with(settings.motion_blur as usize, Default::default);
+        self.subframe_ms = subframe_ms(&self.sim, &settings);
+        self.settings = settings;
+        self.rebuild_scene(layout);
+        Ok(())
+    }
+
+    /// Draw with another skin (rebuilds the atlas).
+    pub fn set_skin(&mut self, skin: Arc<Skin>) {
+        self.skin = skin;
+        let layout = layout_of(&self.settings);
+        let (assets, levels, key) = load_atlas(&self.skin, &self.sim, &self.settings, &layout);
+        self.gpu.set_atlas(&levels);
+        self.assets = assets;
+        self.atlas_key = key;
+        self.rebuild_scene(layout);
+    }
+
+    /// Draw over another background (straight alpha, any size), or none
+    /// (black).
+    pub fn set_background(&mut self, background: Option<RgbaImage>) {
+        let background = background.filter(|b| b.width() > 0 && b.height() > 0);
+        self.background_size = background
+            .as_ref()
+            .map(|b| glam::Vec2::new(b.width() as f32, b.height() as f32));
+        let key = BackgroundKey::of(&self.settings);
+        let prepared = background.as_ref().map(|b| {
+            prepare_background(
+                b.clone(),
+                key.width,
+                key.height,
+                self.settings.background_blur,
+            )
+        });
+        self.gpu.set_background(prepared.as_ref());
+        self.background_key = background.as_ref().map(|_| key);
+        self.background = background;
+        self.rebuild_scene(layout_of(&self.settings));
+    }
+
+    fn rebuild_scene(&mut self, layout: Layout) {
+        self.scene = scene::Scene::new(
+            self.sim.clone(),
+            self.settings.clone(),
+            layout,
+            self.assets.clone(),
+            self.background_size,
+        );
+    }
+
+    /// The settings in effect: clamped ([`RenderSettings::clamped`]), and
+    /// `motion_blur` 1 where the device cannot blend into a float target
+    /// (some WebGL2 devices, see [`SceneRenderer::motion_blur_supported`]).
+    pub fn settings(&self) -> &RenderSettings {
+        &self.settings
+    }
+
+    /// Motion blur works on this device (WebGPU and native always; WebGL2
+    /// only with float colour buffers). Without it, `motion_blur` is 1.
+    pub fn motion_blur_supported(&self) -> bool {
+        self.gpu.ctx.accum_supported
+    }
+
+    /// Largest frame side the device allows (2048 or more; WebGL2 devices
+    /// commonly 4096 to 16384).
+    pub fn max_frame_size(&self) -> u32 {
+        self.gpu.ctx.max_texture
     }
 
     /// The GPU in use.
     pub fn gpu_info(&self) -> &GpuInfo {
-        &self.gpu.info
+        &self.gpu.ctx.info
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.gpu.ctx.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.gpu.ctx.queue
     }
 
     /// Screen layout of the frames.
@@ -386,26 +732,225 @@ impl Renderer {
     /// `results_screen_s` is 0. It starts one second (video time) after the
     /// play ends (last object, last judgment) and lasts `results_screen_s`
     /// seconds of video (`results_screen_s * 1000 * clock_rate` ms of map
+    /// time). Frames at map times inside it show the results (a player
+    /// keeps drawing past the audio's end to show them).
+    pub fn results_screen(&self) -> Option<std::ops::Range<f64>> {
+        self.scene.results_screen()
+    }
+}
+
+/// The CPU side of a renderer's setup (atlas, background), done before the
+/// device is opened: the native renderer always did it in that order, and
+/// with several renderers set up at once (one per video chunk) memory peaks
+/// lower that way.
+struct Prepared {
+    sim: Arc<Simulation>,
+    skin: Arc<Skin>,
+    /// Clamped.
+    settings: RenderSettings,
+    layout: Layout,
+    assets: assets::Assets,
+    atlas_levels: Vec<Vec<RgbaImage>>,
+    atlas_key: AtlasKey,
+    /// The background as given, when kept for live changes.
+    background: Option<RgbaImage>,
+    background_size: Option<glam::Vec2>,
+    background_key: Option<BackgroundKey>,
+    prepared_background: Option<RgbaImage>,
+}
+
+impl Prepared {
+    /// `keep_background`: keep the background as given, for live changes
+    /// of size or blur (else only its prepared copy on the GPU stays).
+    fn new(
+        sim: Arc<Simulation>,
+        skin: Arc<Skin>,
+        background: Option<RgbaImage>,
+        settings: RenderSettings,
+        keep_background: bool,
+    ) -> anyhow::Result<Prepared> {
+        let settings = settings.clamped();
+        check_frame_size(&settings)?;
+        let layout = layout_of(&settings);
+        let (assets, atlas_levels, atlas_key) = load_atlas(&skin, &sim, &settings, &layout);
+        let background = background.filter(|b| b.width() > 0 && b.height() > 0);
+        let background_size = background
+            .as_ref()
+            .map(|b| glam::Vec2::new(b.width() as f32, b.height() as f32));
+        let background_key = background.as_ref().map(|_| BackgroundKey::of(&settings));
+        let prepare = |b: RgbaImage, k: BackgroundKey| {
+            prepare_background(b, k.width, k.height, settings.background_blur)
+        };
+        let (background, prepared_background) = match (background, background_key) {
+            (Some(b), Some(k)) if keep_background => {
+                let prepared = prepare(b.clone(), k);
+                (Some(b), Some(prepared))
+            }
+            (Some(b), Some(k)) => (None, Some(prepare(b, k))),
+            _ => (None, None),
+        };
+        Ok(Prepared {
+            sim,
+            skin,
+            settings,
+            layout,
+            assets,
+            atlas_levels,
+            atlas_key,
+            background,
+            background_size,
+            background_key,
+            prepared_background,
+        })
+    }
+}
+
+/// The settings a renderer on `ctx` uses: clamped, without motion blur where
+/// the device cannot do it.
+fn effective_settings(settings: RenderSettings, ctx: &gpu::Context) -> RenderSettings {
+    let mut settings = settings.clamped();
+    if !ctx.accum_supported {
+        settings.motion_blur = 1;
+    }
+    settings
+}
+
+fn check_frame_size(settings: &RenderSettings) -> anyhow::Result<()> {
+    if settings.width == 0 || settings.height == 0 {
+        anyhow::bail!(
+            "frame size must not be zero ({}x{})",
+            settings.width,
+            settings.height
+        );
+    }
+    Ok(())
+}
+
+fn layout_of(settings: &RenderSettings) -> Layout {
+    Layout::scaled(
+        settings.width,
+        settings.height,
+        settings.playfield_scale,
+        settings.hud_scale,
+    )
+}
+
+/// Map time between two motion blur sub-frames.
+fn subframe_ms(sim: &Simulation, settings: &RenderSettings) -> f64 {
+    let clock = if sim.difficulty.clock_rate > 0.0 {
+        sim.difficulty.clock_rate
+    } else {
+        1.0
+    };
+    1000.0 / settings.fps as f64 * clock / settings.motion_blur as f64
+}
+
+/// The skin's elements and the HUD text packed into an atlas
+/// (`levels[mip][layer]`).
+fn load_atlas(
+    skin: &Arc<Skin>,
+    sim: &Simulation,
+    settings: &RenderSettings,
+    layout: &Layout,
+) -> (assets::Assets, Vec<Vec<RgbaImage>>, AtlasKey) {
+    let key = AtlasKey::of(skin, sim, settings, layout);
+    let mut atlas = atlas::AtlasBuilder::new();
+    let assets = assets::Assets::load(
+        skin,
+        &mut atlas,
+        layout.hud_scale,
+        &key.extra_chars,
+        key.builtin_cursor,
+    );
+    (assets, atlas.into_mips(), key)
+}
+
+impl AtlasKey {
+    fn of(skin: &Arc<Skin>, sim: &Simulation, settings: &RenderSettings, layout: &Layout) -> Self {
+        AtlasKey {
+            skin: Arc::as_ptr(skin) as usize,
+            hud_scale: layout.hud_scale.to_bits(),
+            extra_chars: scene::Scene::extra_chars(sim, settings),
+            builtin_cursor: !settings.skin_cursor,
+        }
+    }
+}
+
+impl BackgroundKey {
+    /// Parallax moves a slightly enlarged background: keep the pixels it
+    /// needs.
+    fn of(settings: &RenderSettings) -> Self {
+        let cover = if settings.background_parallax {
+            1.0 + 2.0 * scene::PARALLAX
+        } else {
+            1.0
+        };
+        BackgroundKey {
+            width: (settings.width as f32 * cover) as u32,
+            height: (settings.height as f32 * cover) as u32,
+            blur: settings.background_blur.to_bits(),
+        }
+    }
+}
+
+/// Headless renderer of one play into video frames: [`SceneRenderer`] plus
+/// the packing (RGBA / YUV 4:2:0) and pipelined readback of the frames.
+/// Native only.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Renderer {
+    core: SceneRenderer,
+    readback: readback::Readback,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Renderer {
+    /// Set up the GPU (any adapter wgpu finds, software included) and upload
+    /// the skin's textures and the background. Out-of-range settings are
+    /// clamped ([`RenderSettings::clamped`]).
+    pub fn new(
+        sim: Arc<Simulation>,
+        skin: Arc<Skin>,
+        background: Option<RgbaImage>,
+        settings: RenderSettings,
+    ) -> anyhow::Result<Renderer> {
+        check_frame_size(&settings)?;
+        let frame_format = settings.frame_format;
+        // The size never changes: the prepared copy on the GPU is enough.
+        let prepared = Prepared::new(sim, skin, background, settings, false)?;
+        let ctx = gpu::open_device(prepared.settings.width, prepared.settings.height)?;
+        let core = SceneRenderer::build(ctx, prepared)?;
+        let readback = readback::Readback::new(&core.gpu, frame_format);
+        Ok(Renderer { core, readback })
+    }
+
+    /// Layout of the frames passed to the sink.
+    pub fn frame_format(&self) -> FrameFormat {
+        self.readback.format()
+    }
+
+    /// The GPU in use.
+    pub fn gpu_info(&self) -> &GpuInfo {
+        self.core.gpu_info()
+    }
+
+    /// Screen layout of the frames.
+    pub fn layout(&self) -> &Layout {
+        self.core.layout()
+    }
+
+    /// Map-time range of the results screen, `None` when
+    /// `results_screen_s` is 0. It starts one second (video time) after the
+    /// play ends (last object, last judgment) and lasts `results_screen_s`
+    /// seconds of video (`results_screen_s * 1000 * clock_rate` ms of map
     /// time). Frames at map times inside it show the results; to include
     /// it, a video must run until its end.
     pub fn results_screen(&self) -> Option<std::ops::Range<f64>> {
-        self.scene.results_screen()
+        self.core.results_screen()
     }
 
     /// Start of [`Renderer::results_screen`] (map time, ms).
     pub fn results_screen_start(&self) -> Option<f64> {
         self.results_screen().map(|r| r.start)
-    }
-
-    /// Fill the sub-frame draw lists for an output frame at `t`: with motion
-    /// blur, sub-frames are evenly spaced over the frame interval ending at
-    /// `t`.
-    fn build(&mut self, t: f64) {
-        let n = self.frames.len();
-        for (k, fb) in self.frames.iter_mut().enumerate() {
-            let sub = t - (n - 1 - k) as f64 * self.subframe_ms;
-            self.scene.build(sub, fb);
-        }
     }
 
     /// Render one frame per entry of `map_times` (map time, ms), in order, and
@@ -419,21 +964,43 @@ impl Renderer {
     ) -> anyhow::Result<()> {
         let result = (|| {
             for &t in map_times {
-                self.build(t);
-                self.gpu.submit(&self.frames, sink)?;
+                self.core.build_frames(t);
+                self.readback
+                    .submit(&mut self.core.gpu, &self.core.frames, sink)?;
             }
-            self.gpu.flush(sink)
+            self.readback.flush(&self.core.gpu.ctx.device, sink)
         })();
         if result.is_err() {
-            self.gpu.abandon();
+            self.readback.abandon(&self.core.gpu.ctx.device);
         }
         result
     }
 
     /// Render a single frame at `map_time` as an RGBA image (thumbnails, tests).
     pub fn render_image(&mut self, map_time: f64) -> anyhow::Result<RgbaImage> {
-        self.build(map_time);
-        self.gpu.render_image(&self.frames)
+        self.core.build_frames(map_time);
+        self.readback
+            .render_image(&mut self.core.gpu, &self.core.frames)
+    }
+
+    /// Draw the frame at `map_time_ms` into `view` (see
+    /// [`SceneRenderer::render_to_view`]), on this renderer's device
+    /// ([`Renderer::device`]).
+    pub fn render_to_view(&mut self, view: &wgpu::TextureView, map_time_ms: f64) {
+        self.core.render_to_view(view, map_time_ms);
+    }
+
+    /// The core this renderer draws with.
+    pub fn scene_renderer(&self) -> &SceneRenderer {
+        &self.core
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        self.core.device()
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        self.core.queue()
     }
 }
 

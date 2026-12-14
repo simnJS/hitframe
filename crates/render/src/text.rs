@@ -114,6 +114,7 @@ struct Glyph {
 }
 
 /// A TrueType font rasterised at one pixel size.
+#[derive(Clone)]
 pub struct TtfFont {
     font: std::sync::Arc<fontdue::Font>,
     px: f32,

@@ -335,6 +335,19 @@ below (same NV12 pack, same "GPU frame sink" API).
   `Buffer::from_raw_managed`, `Queue::add_signal_semaphore` are public but
   `unsafe` wgpu-hal APIs that change between wgpu majors; a wgpu upgrade
   will need a look at ~50 lines.
+* **Several Vulkan devices in one process crash now and then on this
+  machine.** On 2026-12-14 the kernel log shows segfaults and a general
+  protection fault inside the Vulkan loader (`libvulkan.so.1.4.341`, at
+  offsets 0x236dc / 0x236f2 every time). They hit threads named
+  `render-chunk-N` / `chunked_render_` (the chunked pipeline branch, one
+  renderer per range) and the test thread `every_option_re`
+  (`osu-renderer`'s `tests/render.rs`, whose tests create renderers in
+  parallel). Not caused by zero-copy (this prototype opens a single
+  device), and not reproduced in 5 runs of the renderer tests alone. But
+  the plan below also gives each range worker its own renderer, so the
+  integration should create (and drop) the wgpu instances and devices one
+  at a time, or share one `wgpu::Instance`. Whether that removes the
+  crash is untested.
 * **CI** has no NVIDIA GPU: unit tests stay on the pipe path; the zero-copy
   path gets an `#[ignore]` GPU test (encode 120 frames, check frame count and
   PSNR against the pipe path) run on the render machine.
@@ -427,8 +440,10 @@ let chunk = zero_copy_enabled(&opts)
     .unwrap_or_else(|e| { tracing::info!("zero-copy unavailable ({e:#}), using the ffmpeg pipe"); None });
 ```
 
-All ranges of a render take the same path (decided by the first range's
-probe); a failure in the middle of a render fails the job like today (no
+Create the range workers' renderers (and `NvencChunk`s) one after the
+other, not in parallel (see the Vulkan loader crash under "Complexity and
+portability"). All ranges of a render take the same path (decided by the
+first range's probe); a failure in the middle of a render fails the job like today (no
 silent switch halfway). The server counts NVENC sessions per GPU when it
 runs renders in parallel (one per range on either path; GeForce cards have a
 system-wide session cap, 12 on current drivers per NVIDIA's NVENC

@@ -2,6 +2,7 @@ use std::{
     fmt::Write,
     fs,
     path::{Path, PathBuf},
+    process::{Child, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -14,17 +15,18 @@ use tempfile::TempDir;
 use crate::{
     Codec, VideoEncoder, VideoOptions, ffmpeg,
     hls::{LiveChapter, LiveFiles, LiveStream},
-    video::{Encoder, frame_bytes, map_video_audio, publish_mp4, video_micros},
+    video::{Encoder, frame_bytes, publish_mp4, video_micros},
 };
 
 /// Encode consecutive H.264 frame ranges concurrently, then stream-copy them
 /// into a faststart MP4. Each sink takes one range, in presentation order.
 pub struct ChunkedEncoder {
+    // Drop the audio process before cleaning up its files.
+    audio: Option<AudioEncode>,
     work: Arc<Work>,
     chunk_frames: Vec<u64>,
     fps: u32,
     output: PathBuf,
-    audio: Option<PathBuf>,
     live: Option<LiveStream>,
 }
 
@@ -43,6 +45,11 @@ struct Work {
     finished: AtomicUsize,
 }
 
+struct AudioEncode {
+    child: Option<Child>,
+    output: PathBuf,
+}
+
 impl ChunkedEncoder {
     /// Start one ffmpeg process per chunk. `chunk_frames` specifies the
     /// exact number of frames in each consecutive range. Renderers must be able
@@ -53,6 +60,7 @@ impl ChunkedEncoder {
     /// drive every returned sink to completion before calling [Self::finish].
     /// When progressive playback is enabled, schedule the first sink first so
     /// playback can start while later ranges render.
+    /// The final MP4's audio is encoded while the video chunks render.
     pub fn start(
         opts: &VideoOptions,
         audio: Option<&Path>,
@@ -69,13 +77,12 @@ impl ChunkedEncoder {
             !chunk_frames.is_empty() && !chunk_frames.contains(&0),
             "chunked encoding requires at least one frame in every chunk"
         );
-        let total = chunk_frames
+        let duration_us = chunk_frames
             .iter()
-            .try_fold(0_u64, |sum, &n| sum.checked_add(n));
-        ensure!(
-            total.is_some_and(|n| video_micros(n, opts.fps) <= i64::MAX as u128),
-            "chunked video duration overflow"
-        );
+            .try_fold(0_u64, |sum, &n| sum.checked_add(n))
+            .map(|frames| video_micros(frames, opts.fps))
+            .filter(|&us| us <= i64::MAX as u128)
+            .context("chunked video duration overflow")?;
 
         let output = std::path::absolute(&opts.output)?;
         let audio = audio.map(std::path::absolute).transpose()?;
@@ -93,6 +100,10 @@ impl ChunkedEncoder {
             live_files: live.as_ref().map(|live| Arc::clone(&live.files)),
             finished: AtomicUsize::new(0),
         });
+        let audio_encode = audio
+            .as_deref()
+            .map(|path| AudioEncode::start(path, work.dir.path().join("audio.m4a"), duration_us))
+            .transpose()?;
         let encoder = Encoder::select(opts)?;
         let mut chunk_opts = opts.clone();
         let mut sinks = Vec::with_capacity(chunk_frames.len());
@@ -117,11 +128,11 @@ impl ChunkedEncoder {
             start_frame += remaining;
         }
         let job = Self {
+            audio: audio_encode,
             work,
             chunk_frames: chunk_frames.to_vec(),
             fps: opts.fps,
             output,
-            audio,
             live,
         };
         Ok((job, sinks))
@@ -129,7 +140,7 @@ impl ChunkedEncoder {
 
     /// Join finished chunks without re-encoding, mux optional audio starting at
     /// video time zero, and publish the finished MP4.
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         ensure!(
             self.work.finished.load(Ordering::Acquire) == self.chunk_frames.len(),
             "cannot join video before all chunks finish successfully"
@@ -141,11 +152,13 @@ impl ChunkedEncoder {
 
         let mut command = ffmpeg::command();
         command.args(["-f", "concat", "-i"]).arg(manifest);
-        map_video_audio(
-            &mut command,
-            self.audio.as_deref(),
-            video_micros(self.chunk_frames.iter().sum(), self.fps),
-        )?;
+        if let Some(audio) = &mut self.audio {
+            command.arg("-i").arg(audio.finish()?);
+        }
+        command.args(["-map", "0:v:0"]);
+        if self.audio.is_some() {
+            command.args(["-map", "1:a:0", "-c:a", "copy"]);
+        }
         command
             .arg("-video_track_timescale")
             .arg(self.fps.to_string())
@@ -178,6 +191,55 @@ impl ChunkedEncoder {
             .expect("writing to a String");
         }
         manifest
+    }
+}
+
+impl AudioEncode {
+    fn start(input: &Path, output: PathBuf, duration_us: u128) -> Result<Self> {
+        // MP4 carries the AAC priming edit and the exact duration of the last
+        // packet. Keep the edit list precise through the final stream copy.
+        let child = ffmpeg::command()
+            .arg("-i")
+            .arg(input)
+            .args([
+                "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-af", "apad", "-t",
+            ])
+            .arg(format!("{duration_us}us"))
+            .args(["-movie_timescale", "1000000", "-f", "mp4"])
+            .arg(&output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting ffmpeg to encode audio {}", input.display()))?;
+        Ok(Self {
+            child: Some(child),
+            output,
+        })
+    }
+
+    fn finish(&mut self) -> Result<&Path> {
+        let result = self
+            .child
+            .take()
+            .expect("audio encoder started")
+            .wait_with_output()
+            .context("waiting for ffmpeg audio encoder")?;
+        ensure!(
+            result.status.success(),
+            "encoding audio for the final MP4: {}",
+            ffmpeg::stderr_tail(&result.stderr)
+        );
+        Ok(&self.output)
+    }
+}
+
+impl Drop for AudioEncode {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

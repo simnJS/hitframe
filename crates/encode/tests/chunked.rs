@@ -71,7 +71,7 @@ fn probe(output: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&probe.stdout)?)
 }
 
-fn check_join(hardware: bool, width: u32, height: u32) -> Result<()> {
+fn check_join(hardware: bool, width: u32, height: u32, audio_samples: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let output = dir.path().join("joined video.mp4");
     let audio = dir.path().join("audio.wav");
@@ -84,7 +84,7 @@ fn check_join(hardware: bool, width: u32, height: u32) -> Result<()> {
             sample_format: hound::SampleFormat::Int,
         },
     )?;
-    for i in 0..800 {
+    for i in 0..audio_samples {
         wav.write_sample((i % 80) as i16 * 200 - 8000)?;
     }
     wav.finalize()?;
@@ -139,12 +139,9 @@ fn check_join(hardware: bool, width: u32, height: u32) -> Result<()> {
     let audio = &info["streams"][1];
     assert_eq!(audio["codec_name"], "aac");
     assert_eq!(audio["start_pts"], 0);
+    assert_eq!(audio["time_base"], "1/48000");
+    assert_eq!(audio["duration_ts"], 19 * 48_000 / FPS, "{info}");
     let video_time = 19.0 / f64::from(FPS);
-    let audio_time: f64 = audio["duration"].as_str().unwrap().parse()?;
-    assert!(
-        (video_time - audio_time).abs() <= 1024.0 / 48_000.0,
-        "{info}"
-    );
     let movie_time: f64 = info["format"]["duration"].as_str().unwrap().parse()?;
     assert!((movie_time - video_time).abs() < 1e-6, "{info}");
 
@@ -200,7 +197,9 @@ fn check_join(hardware: bool, width: u32, height: u32) -> Result<()> {
 #[test]
 fn joins_cpu_chunks_without_gaps_or_reordered_frames() -> Result<()> {
     if available("ffmpeg") && available("ffprobe") {
-        check_join(false, 1280, 720)?;
+        // Check a padded track and a track trimmed to the last video frame.
+        check_join(false, 1280, 720, 800)?;
+        check_join(false, WIDTH, HEIGHT, 8000)?;
     }
     Ok(())
 }
@@ -208,7 +207,7 @@ fn joins_cpu_chunks_without_gaps_or_reordered_frames() -> Result<()> {
 #[test]
 fn joins_nvenc_chunks_without_gaps_or_reordered_frames() -> Result<()> {
     if available("ffmpeg") && available("ffprobe") && nvenc_available() {
-        check_join(true, WIDTH, HEIGHT)?;
+        check_join(true, WIDTH, HEIGHT, 8000)?;
     }
     Ok(())
 }
@@ -232,6 +231,31 @@ fn incomplete_chunk_cannot_publish_or_replace_output() -> Result<()> {
             .contains("missing 2 frames")
     );
     assert!(job.finish().is_err());
+    assert_eq!(fs::read_to_string(output)?, "existing file");
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_background_audio_cannot_replace_output() -> Result<()> {
+    if !available("ffmpeg") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let output = dir.path().join("replay.mp4");
+    let missing = dir.path().join("missing.wav");
+    fs::write(&output, "existing file")?;
+    let (job, mut sinks) = ChunkedEncoder::start(&options(&output, false), Some(&missing), &[1])?;
+    let mut sink = sinks.pop().unwrap();
+    sink.write_frame(&[128; (WIDTH * HEIGHT * 3 / 2) as usize])?;
+    sink.finish()?;
+
+    let error = job.finish().unwrap_err().to_string();
+    assert!(
+        error.contains("encoding audio for the final MP4"),
+        "{error}"
+    );
+    assert!(error.contains("missing.wav"), "{error}");
     assert_eq!(fs::read_to_string(output)?, "existing file");
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())

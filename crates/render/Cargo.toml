@@ -19,3 +19,6 @@ fontdue = "0.9"
 
 [dev-dependencies]
 glam.workspace = true
+serde_json.workspace = true
+osr.workspace = true
+zip.workspace = true

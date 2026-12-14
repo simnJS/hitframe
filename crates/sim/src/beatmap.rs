@@ -12,7 +12,8 @@ use rosu_map::section::hit_objects::{Curve, CurveBuffers, HitObjectKind};
 
 use crate::difficulty::{BaseDifficulty, Rules};
 use crate::{
-    BeatmapInfo, HitObject, ObjectKind, Ruleset, SampleSet, Samples, SliderData, SliderTick, sound,
+    BeatmapInfo, HitObject, ObjectKind, Ruleset, SampleSet, Samples, SliderData, SliderTick,
+    StrainGraph, TimingPoint, sound,
 };
 
 /// Distance under which objects stack.
@@ -276,6 +277,32 @@ fn main_beat_length(map: &rosu_map::Beatmap, last_time: f64) -> f64 {
             if d > acc.1 { (b, d) } else { acc }
         })
         .0
+}
+
+/// Kiai sections (start, end), shifted by `offset`; one still on at the end
+/// closes at `last_time`.
+fn kiai_sections(map: &rosu_map::Beatmap, offset: f64, last_time: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut start: Option<f64> = None;
+    for e in &map.control_points.effect_points {
+        let t = e.time + offset;
+        match (start, e.kiai) {
+            (None, true) => start = Some(t),
+            (Some(s), false) => {
+                if t > s {
+                    out.push((s, t));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start
+        && last_time > s
+    {
+        out.push((s, last_time));
+    }
+    out
 }
 
 impl Map {
@@ -586,6 +613,18 @@ impl Map {
             stars: 0.0,
             max_combo: 0,
             main_beat_length: main_beat_length(&bm, last_time - offset),
+            timing_points: bm
+                .control_points
+                .timing_points
+                .iter()
+                .map(|tp| TimingPoint {
+                    time: tp.time + offset,
+                    beat_length: tp.beat_len,
+                    meter: tp.time_signature.numerator.get(),
+                })
+                .collect(),
+            kiai: kiai_sections(&bm, offset, last_time),
+            strains: StrainGraph::default(),
         };
 
         Ok((
@@ -862,6 +901,9 @@ SliderTickRate:2
 
 [TimingPoints]
 1000,500,4,2,0,60,1,0
+3000,-100,4,2,0,60,0,1
+5000,-100,4,2,0,60,0,0
+6500,750,3,2,0,60,1,1
 
 [Colours]
 Combo1 : 255,0,0
@@ -963,6 +1005,37 @@ Combo3 : 0,0,255
         assert_eq!(info.breaks, vec![(5000.0, 6000.0)]);
         assert_eq!(info.combo_colors.len(), 3);
         assert!((info.main_beat_length - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timing_points_and_kiai() {
+        let (map, _) = parse(false, Ruleset::Lazer);
+        let info = &map.info;
+        assert_eq!(
+            info.timing_points,
+            vec![
+                TimingPoint {
+                    time: 1000.0,
+                    beat_length: 500.0,
+                    meter: 4
+                },
+                TimingPoint {
+                    time: 6500.0,
+                    beat_length: 750.0,
+                    meter: 3
+                },
+            ]
+        );
+        // Kiai from 3000 to 5000, then from 6500 to the end of the last object.
+        assert_eq!(info.kiai, vec![(3000.0, 5000.0), (6500.0, 7000.0)]);
+        assert!(!info.in_kiai(2999.0) && info.in_kiai(3000.0) && info.in_kiai(4999.0));
+        assert!(!info.in_kiai(5000.0) && info.in_kiai(6600.0) && !info.in_kiai(7000.0));
+        // Beats: every 500 ms from 1000 (4/4), then every 750 ms from 6500 (3/4).
+        assert_eq!(info.beat_at(2600.0), Some((2500.0, 500.0, 3)));
+        assert_eq!(info.beat_at(3000.0), Some((3000.0, 500.0, 0)));
+        assert_eq!(info.beat_at(8000.0), Some((8000.0, 750.0, 2)));
+        // Before the first timing point, beats extend backwards.
+        assert_eq!(info.beat_at(600.0), Some((500.0, 500.0, 3)));
     }
 
     #[test]

@@ -73,6 +73,79 @@ pub struct BeatmapInfo {
     pub max_combo: u32,
     /// Beat length (ms) of the main (longest) timing section, for BPM display.
     pub main_beat_length: f64,
+    /// Uninherited timing points (red lines), sorted by time: beat times for
+    /// effects that follow the music. Empty for maps without any.
+    #[serde(default)]
+    pub timing_points: Vec<TimingPoint>,
+    /// Kiai sections (start, end) in map time, sorted. A kiai still on at the
+    /// end of the map ends with the last object.
+    #[serde(default)]
+    pub kiai: Vec<(f64, f64)>,
+    /// Difficulty strain over time with the replay's mods (rosu-pp), to plot.
+    #[serde(default)]
+    pub strains: StrainGraph,
+}
+
+/// An uninherited timing point: where beats fall from `time` on.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimingPoint {
+    /// Map time (ms) of the first beat.
+    pub time: f64,
+    /// Beat length (ms, map time).
+    pub beat_length: f64,
+    /// Beats per bar (time signature numerator).
+    pub meter: u32,
+}
+
+/// Strain peaks of fixed-length sections (rosu-pp's `Difficulty::strains`):
+/// `peaks[i]` is the hardest strain in map time
+/// `[start + i * section, start + (i + 1) * section)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StrainGraph {
+    /// Map time (ms) the first section starts at.
+    pub start: f64,
+    /// Section length (ms, map time; 400 ms of real time).
+    pub section: f64,
+    /// Aim + speed strain peak of each section.
+    pub peaks: Vec<f64>,
+}
+
+impl StrainGraph {
+    /// Strain peak of the section containing map time `t` (0 outside).
+    pub fn at(&self, t: f64) -> f64 {
+        if self.section <= 0.0 || t < self.start {
+            return 0.0;
+        }
+        let i = ((t - self.start) / self.section) as usize;
+        self.peaks.get(i).copied().unwrap_or(0.0)
+    }
+}
+
+impl BeatmapInfo {
+    /// Whether map time `t` is inside a kiai section.
+    pub fn in_kiai(&self, t: f64) -> bool {
+        let i = self.kiai.partition_point(|k| k.0 <= t);
+        i > 0 && t < self.kiai[i - 1].1
+    }
+
+    /// The beat at map time `t`: (time of the last beat at or before `t`,
+    /// beat length, index of that beat in its bar: 0 = downbeat). `None`
+    /// without timing points.
+    pub fn beat_at(&self, t: f64) -> Option<(f64, f64, u32)> {
+        let tps = &self.timing_points;
+        if tps.is_empty() {
+            return None;
+        }
+        let i = tps.partition_point(|p| p.time <= t).max(1) - 1;
+        let tp = tps[i];
+        if tp.beat_length <= 0.0 {
+            return None;
+        }
+        let n = ((t - tp.time) / tp.beat_length).floor();
+        let meter = tp.meter.max(1) as f64;
+        let in_bar = n.rem_euclid(meter) as u32;
+        Some((tp.time + n * tp.beat_length, tp.beat_length, in_bar))
+    }
 }
 
 /// Difficulty values with mods applied.
@@ -481,5 +554,32 @@ impl Simulation {
             pos: Vec2::new(a.x, a.y).lerp(Vec2::new(b.x, b.y), k),
             keys: a.keys,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strain_graph_lookup() {
+        let g = StrainGraph {
+            start: 1000.0,
+            section: 400.0,
+            peaks: vec![1.0, 2.0, 3.0],
+        };
+        assert_eq!(g.at(999.0), 0.0);
+        assert_eq!(g.at(1000.0), 1.0);
+        assert_eq!(g.at(1799.0), 2.0);
+        assert_eq!(g.at(2199.0), 3.0);
+        assert_eq!(g.at(2200.0), 0.0);
+        assert_eq!(StrainGraph::default().at(5.0), 0.0);
+    }
+
+    #[test]
+    fn beats_need_timing() {
+        let info = BeatmapInfo::default();
+        assert_eq!(info.beat_at(100.0), None);
+        assert!(!info.in_kiai(100.0));
     }
 }

@@ -19,22 +19,36 @@ pub struct Layout {
     pub playfield_scale: f32,
     /// Screen position of osu! px (0, 0).
     pub playfield_offset: Vec2,
-    /// Screen px per HUD unit (= per @1x skin pixel).
+    /// Screen px per HUD unit (= per @1x skin pixel), the user's HUD size
+    /// multiplier included.
     pub hud_scale: f32,
-    /// Width of the HUD space in units (768 x aspect ratio).
+    /// Width of the HUD space in units (768 x aspect ratio at HUD size 1).
     pub hud_width: f32,
+    /// Height of the HUD space in units (768 at HUD size 1).
+    pub hud_height: f32,
+    /// Screen px per @1x skin pixel for elements outside the HUD (cursor,
+    /// spinner): `height / 768`, whatever the HUD size.
+    pub skin_scale: f32,
 }
 
 impl Layout {
     pub fn new(width: u32, height: u32) -> Layout {
+        Layout::scaled(width, height, 1.0, 1.0)
+    }
+
+    /// Layout with the playfield and the HUD resized by `playfield` and `hud`
+    /// (1.0 = osu!stable). The playfield stays centred; the HUD keeps its
+    /// anchors on the frame edges.
+    pub fn scaled(width: u32, height: u32, playfield: f32, hud: f32) -> Layout {
         let (w, h) = (width as f32, height as f32);
         // Fit the 640x480 reference (playfield + margins) in the frame.
-        let playfield_scale = (h / 480.0).min(w / 640.0);
+        let playfield_scale = (h / 480.0).min(w / 640.0) * playfield;
         let playfield_offset = Vec2::new(
             (w - 512.0 * playfield_scale) / 2.0,
             (h - 384.0 * playfield_scale) / 2.0 + PLAYFIELD_SHIFT_Y * playfield_scale,
         );
-        let hud_scale = h / HUD_HEIGHT;
+        let skin_scale = h / HUD_HEIGHT;
+        let hud_scale = skin_scale * hud;
         Layout {
             width: w,
             height: h,
@@ -42,6 +56,8 @@ impl Layout {
             playfield_offset,
             hud_scale,
             hud_width: w / hud_scale,
+            hud_height: h / hud_scale,
+            skin_scale,
         }
     }
 
@@ -110,6 +126,28 @@ mod tests {
         // CS4: radius 36.48 osu px; a 128 px @1x circle spans 72.96 osu px.
         let s = l.object_scale(36.48);
         assert!((128.0 * s - 72.96).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scaled_playfield_stays_centred_and_hud_anchored() {
+        let l = Layout::scaled(1920, 1080, 0.5, 2.0);
+        assert_eq!(l.playfield_scale, 1.125);
+        assert_eq!(
+            l.osu_to_screen(Vec2::new(256.0, 192.0)),
+            Vec2::new(960.0, 540.0 + 9.0)
+        );
+        assert_eq!(l.hud_scale, 2.8125);
+        assert_eq!(l.skin_scale, 1.40625);
+        assert_eq!(l.hud_height, 384.0);
+        // The HUD space's bottom right corner is the frame's.
+        assert_eq!(
+            l.hud_to_screen(Vec2::new(l.hud_width, l.hud_height)),
+            Vec2::new(1920.0, 1080.0)
+        );
+        assert_eq!(
+            Layout::scaled(1920, 1080, 1.0, 1.0),
+            Layout::new(1920, 1080)
+        );
     }
 
     #[test]

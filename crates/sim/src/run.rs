@@ -240,9 +240,17 @@ pub(crate) fn run(osu_file: &[u8], replay: &Replay) -> anyhow::Result<Simulation
             o.time = r.judged_at;
         }
     }
-    let pp = pp::compute(osu_file, &mods, &obj_pp, &stats, ruleset == Ruleset::Stable)?;
+    let pp = pp::compute(
+        osu_file,
+        &mods,
+        &obj_pp,
+        &stats,
+        ruleset == Ruleset::Stable,
+        objects.get(1).map(|o| o.start_time),
+    )?;
     map.info.stars = pp.stars;
     map.info.max_combo = pp.max_combo;
+    map.info.strains = pp.strains;
 
     for (r, o) in results.iter_mut().zip(objects) {
         if let (Some(s), ObjectKind::Slider(_)) = (r.slider.as_mut(), &o.kind) {

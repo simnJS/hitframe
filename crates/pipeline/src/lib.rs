@@ -9,12 +9,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use osu_encode::{AudioOptions, VideoEncoder, VideoOptions, mix_audio};
+use osu_encode::{AudioOptions, ChunkSink, ChunkedEncoder, VideoEncoder, VideoOptions, mix_audio};
 use osu_renderer::Renderer;
 use osu_sim::Simulation;
 use osu_skin::{RgbaImage, Skin};
@@ -162,6 +163,7 @@ pub fn render(
             work_dir: job.work_dir.clone(),
             options: job.options.clone(),
             map_time_range: None,
+            chunks: None,
         },
         &mut progress,
         cancel,
@@ -225,6 +227,10 @@ pub struct VideoJob {
     /// Render only this span (map ms) instead of the whole play (tests,
     /// previews).
     pub map_time_range: Option<(f64, f64)>,
+    /// Render and encode the video in this many consecutive chunks at once
+    /// (one renderer and one encoder session each; H.264 only, chunks of 2 s
+    /// at least). `None`: `OSU_RENDER_CHUNKS` from the environment, else 3.
+    pub chunks: Option<u64>,
 }
 
 /// What [`render_play`] wrote.
@@ -493,101 +499,100 @@ fn render_video(
         output: job.output.clone(),
     };
     if job.stream_dir.is_some() {
-        // TODO(stream, after 605a9349 lands): osu-encode has no HLS output
-        // yet. Once `VideoOptions` gains `stream_dir`, set it in the literal
-        // above from `job.stream_dir` (create the folder first) and drop this
-        // warning; the contract is `RenderJob::stream_dir` (stream.m3u8, EVENT
-        // playlist of fMP4 segments, ENDLIST at the end), which the server
-        // serves as /media/{id}/stream/. With chunked encoding (TODO(chunks)
-        // below) the playlist must list chunk 0's segments as soon as they
-        // exist, the next chunks' in timeline order (discontinuity + map per
-        // chunk if their init segments differ).
+        // TODO(stream): set `stream_dir` in the literal above once osu-encode
+        // has it (605a9349); both encoders below then publish the stream.
         tracing::warn!("live HLS stream requested, but this osu-encode cannot publish one yet");
     }
+    let chunks = chunk_frames(options.codec, &timeline, job.chunks);
 
-    // The audio is mixed and ffmpeg started (it needs the mixed track) while
-    // the GPU is set up and the skin uploaded.
-    let (renderer, encoder) = thread::scope(|s| {
+    // The audio is mixed and the encoder started (it needs the mixed track)
+    // while the GPU is set up and the skin uploaded, one renderer per chunk.
+    let (renderers, encoder) = thread::scope(|s| {
         let encoder = s.spawn(|| -> Result<_> {
             let t = Instant::now();
             mix_audio(sim, &play.skin, &audio_options).context("mixing the audio track")?;
             let audio_s = t.elapsed().as_secs_f64();
             check_cancel(cancel)?;
-            let encoder = VideoEncoder::start(&video_options, Some(&audio_path))
-                .context("starting the video encoder")?;
+            let encoder = Encoder::start(&video_options, &audio_path, &chunks)?;
             Ok((encoder, audio_s, t.elapsed().as_secs_f64() - audio_s))
         });
         let t = Instant::now();
-        let renderer = Renderer::new(
-            sim.clone(),
-            play.skin.clone(),
-            play.background.clone(),
-            settings.clone(),
-        )
-        .context("setting up the GPU renderer");
+        let new_renderer = || {
+            Renderer::new(
+                sim.clone(),
+                play.skin.clone(),
+                play.background.clone(),
+                settings.clone(),
+            )
+            .context("setting up the GPU renderer")
+        };
+        let others: Vec<_> = (1..chunks.len()).map(|_| s.spawn(new_renderer)).collect();
+        let first = new_renderer();
+        let renderers = std::iter::once(first)
+            .chain(others.into_iter().map(|h| {
+                h.join()
+                    .map_err(|_| anyhow!("GPU renderer setup panicked"))?
+            }))
+            .collect::<Result<Vec<_>>>();
         let renderer_s = t.elapsed().as_secs_f64();
         let encoder = encoder
             .join()
             .map_err(|_| anyhow!("audio mixing panicked"))
             .and_then(|r| r);
-        (renderer.map(|r| (r, renderer_s)), encoder)
+        (renderers.map(|r| (r, renderer_s)), encoder)
     });
-    let (mut renderer, renderer_s) = renderer?;
-    let (mut encoder, audio_s, encoder_start_s) = encoder?;
+    let (mut renderers, renderer_s) = renderers?;
+    let (encoder, audio_s, encoder_start_s) = encoder?;
+    let Encoder { sinks, join } = encoder;
     timings.push(("audio mix".to_owned(), audio_s));
     timings.push(("encoder start".to_owned(), encoder_start_s));
     timings.push(("renderer setup".to_owned(), renderer_s));
     lap("audio + setup (parallel)", &mut timings);
-    ensure!(
-        renderer.frame_format() == frame_format,
-        "the renderer produces {:?} frames, {frame_format:?} expected",
-        renderer.frame_format()
+    for renderer in &renderers {
+        ensure!(
+            renderer.frame_format() == frame_format,
+            "the renderer produces {:?} frames, {frame_format:?} expected",
+            renderer.frame_format()
+        );
+    }
+    let gpu = renderers[0].gpu_info().name.clone();
+    let encoder_name = sinks[0].encoder_name().to_owned();
+    tracing::info!(
+        gpu = %gpu,
+        encoder = %encoder_name,
+        frames = timeline.frames,
+        chunks = chunks.len(),
+        "rendering"
     );
-    let gpu = renderer.gpu_info().name.clone();
-    let encoder_name = encoder.encoder_name().to_owned();
-    tracing::info!(gpu = %gpu, encoder = %encoder_name, frames = timeline.frames, "rendering");
 
-    // TODO(chunks, after 605a9349 lands): this single ffmpeg session is the
-    // bottleneck (render alone ~3800 fps at 1080p, render + encode 450-750:
-    // see `cargo run --release -p osu-pipeline --example throughput`). With
-    // `osu_encode::ChunkedEncoder::start(&video_options, Some(&audio_path),
-    // &chunk_frames)` -> (encoder, sinks): split `timeline.map_times()` into
-    // consecutive ranges of `chunk_frames`, give each range its own
-    // `Renderer::new(..)` (setup ~0.4 s, so few chunks) on its own thread
-    // with its sink, chunk 0 started first (it feeds the live stream), report
-    // progress as the sum over chunks, check `cancel` in every sink, render
-    // the thumbnail with any renderer, then `encoder.finish()` (concat +
-    // audio mux). Keep this single-session path for codecs the chunked
-    // encoder refuses (it is H.264 only).
     let result = (|| -> Result<()> {
         check_cancel(cancel)?;
         progress.start_frames(timeline.frames);
-        renderer.render(&timeline.map_times(), &mut |frame| {
-            check_cancel(cancel)?;
-            encoder.write_frame(frame)?;
-            progress.frame_done();
-            Ok(())
-        })?;
+        let chunk_s = render_chunks(
+            &mut renderers,
+            sinks,
+            &timeline,
+            &chunks,
+            job.thumbnail.as_deref().map(|path| (sim.as_ref(), path)),
+            progress,
+            cancel,
+        )?;
         lap("render + encode", &mut timings);
+        for (i, s) in chunk_s.into_iter().enumerate() {
+            timings.push((format!("chunk {i} (render + encode)"), s));
+        }
+        drop(renderers);
         progress.stage(Stage::Finalizing);
-        // ffmpeg finishes the last frames meanwhile.
-        if let Some(path) = &job.thumbnail {
-            write_thumbnail(&mut renderer, sim, &timeline, path)?;
-            lap("thumbnail", &mut timings);
+        if let Some(join) = join {
+            join.finish().context("joining the video chunks")?;
+            lap("join + audio mux", &mut timings);
         }
         Ok(())
     })();
     if let Err(error) = result {
-        drop(encoder);
         let _ = fs::remove_file(&job.output);
         return Err(error);
     }
-    drop(renderer);
-    if let Err(error) = encoder.finish() {
-        let _ = fs::remove_file(&job.output);
-        return Err(error.context("encoding the video"));
-    }
-    lap("encoder finish", &mut timings);
     let output_bytes = fs::metadata(&job.output)
         .with_context(|| format!("reading {}", job.output.display()))?
         .len();
@@ -600,6 +605,204 @@ fn render_video(
         output_bytes,
         timings,
     })
+}
+
+/// Encoder sessions a render uses at most: three concurrent NVENC sessions
+/// were the best on the RTX 4080 SUPER (two engines), see
+/// docs/perf/encoding.md. `VideoJob::chunks` or `OSU_RENDER_CHUNKS`
+/// override it (1 = a single ffmpeg session).
+const MAX_CHUNKS: u64 = 3;
+/// Shortest chunk worth a renderer and an encoder of its own (seconds of
+/// video).
+const MIN_CHUNK_S: u64 = 2;
+
+/// Frames of each consecutive chunk of the timeline, rendered and encoded in
+/// parallel (one chunk: a single session). Only H.264 can be chunked.
+fn chunk_frames(codec: Codec, timeline: &Timeline, chunks: Option<u64>) -> Vec<u64> {
+    let max = chunks
+        .or_else(|| {
+            std::env::var("OSU_RENDER_CHUNKS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(MAX_CHUNKS)
+        .max(1);
+    let n = if codec == Codec::H264 {
+        let by_length = timeline.frames / (MIN_CHUNK_S * u64::from(timeline.fps)).max(1);
+        max.min(by_length).max(1)
+    } else {
+        1
+    };
+    split_frames(timeline.frames, n)
+}
+
+/// `frames` in `n` consecutive near-equal chunks, the longer ones first.
+fn split_frames(frames: u64, n: u64) -> Vec<u64> {
+    let n = n.clamp(1, frames.max(1));
+    (0..n)
+        .map(|i| frames / n + u64::from(i < frames % n))
+        .collect()
+}
+
+/// The encoder of a render: one sink per chunk, and for several chunks the
+/// job that joins them (and muxes the audio) at the end.
+struct Encoder {
+    sinks: Vec<Sink>,
+    join: Option<ChunkedEncoder>,
+}
+
+enum Sink {
+    /// A single session writing the whole video (audio muxed by `finish`).
+    Whole(VideoEncoder),
+    Chunk(ChunkSink),
+}
+
+impl Encoder {
+    fn start(options: &VideoOptions, audio: &Path, chunks: &[u64]) -> Result<Encoder> {
+        if let [_] = chunks {
+            let encoder =
+                VideoEncoder::start(options, Some(audio)).context("starting the video encoder")?;
+            return Ok(Encoder {
+                sinks: vec![Sink::Whole(encoder)],
+                join: None,
+            });
+        }
+        let (join, sinks) = ChunkedEncoder::start(options, Some(audio), chunks)
+            .context("starting the chunked video encoder")?;
+        Ok(Encoder {
+            sinks: sinks.into_iter().map(Sink::Chunk).collect(),
+            join: Some(join),
+        })
+    }
+}
+
+impl Sink {
+    fn encoder_name(&self) -> &str {
+        match self {
+            Sink::Whole(e) => e.encoder_name(),
+            Sink::Chunk(e) => e.encoder_name(),
+        }
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        match self {
+            Sink::Whole(e) => e.write_frame(frame),
+            Sink::Chunk(e) => e.write_frame(frame),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Sink::Whole(e) => e.finish(),
+            Sink::Chunk(e) => e.finish(),
+        }
+    }
+}
+
+/// A chunk stopped because another one failed (its error is the one reported).
+#[derive(Debug)]
+struct Aborted;
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped: another chunk failed")
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// Render chunk `i` of the timeline with `renderers[i]` into `sinks[i]`, all
+/// at once, each on its own thread, frames in order within each chunk; chunk
+/// 0 (the start of the live stream) is started first. The thumbnail, if any,
+/// is drawn by chunk 0's renderer once its frames are out. Progress is
+/// reported from this thread. Returns each chunk's wall time.
+fn render_chunks(
+    renderers: &mut [Renderer],
+    sinks: Vec<Sink>,
+    timeline: &Timeline,
+    chunks: &[u64],
+    thumbnail: Option<(&Simulation, &Path)>,
+    progress: &mut Reporter,
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>> {
+    debug_assert_eq!(chunks.iter().sum::<u64>(), timeline.frames);
+    let done = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    let (finished, finished_rx) = mpsc::channel::<()>();
+    let results = thread::scope(|s| {
+        let mut first_frame = 0;
+        let mut handles = Vec::with_capacity(chunks.len());
+        for (index, ((renderer, mut sink), &frames)) in
+            renderers.iter_mut().zip(sinks).zip(chunks).enumerate()
+        {
+            let times: Vec<f64> = (first_frame..first_frame + frames)
+                .map(|i| timeline.map_time(i))
+                .collect();
+            first_frame += frames;
+            let (done, failed, finished) = (&done, &failed, finished.clone());
+            let thumbnail = thumbnail.filter(|_| index == 0);
+            let work = move || -> Result<f64> {
+                let t = Instant::now();
+                let result = (|| {
+                    renderer.render(&times, &mut |frame| {
+                        check_cancel(cancel)?;
+                        if failed.load(Ordering::Relaxed) {
+                            return Err(Aborted.into());
+                        }
+                        sink.write_frame(frame)?;
+                        done.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })?;
+                    // The encoder finishes the last frames meanwhile.
+                    if let Some((sim, path)) = thumbnail {
+                        write_thumbnail(renderer, sim, timeline, path)?;
+                    }
+                    sink.finish()
+                        .with_context(|| format!("encoding video chunk {index}"))
+                })();
+                if result.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                drop(finished);
+                result.map(|()| t.elapsed().as_secs_f64())
+            };
+            handles.push(
+                thread::Builder::new()
+                    .name(format!("render-chunk-{index}"))
+                    .spawn_scoped(s, work)
+                    .context("starting a render thread"),
+            );
+        }
+        drop(finished);
+        // Every worker drops its sender when it ends.
+        loop {
+            match finished_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            progress.set_frames_done(done.load(Ordering::Relaxed));
+        }
+        progress.set_frames_done(done.load(Ordering::Relaxed));
+        handles
+            .into_iter()
+            .map(|h| h?.join().map_err(|_| anyhow!("a render thread panicked"))?)
+            .collect::<Vec<_>>()
+    });
+    check_cancel(cancel)?;
+    // The chunk that failed first, not the ones it stopped.
+    let mut aborted = None;
+    let mut times = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(t) => times.push(t),
+            Err(e) if e.is::<Aborted>() => aborted = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    match aborted {
+        Some(e) => Err(e),
+        None => Ok(times),
+    }
 }
 
 /// Width of the thumbnail at most (pixels).
@@ -700,5 +903,37 @@ impl Drop for WorkDir {
         {
             tracing::warn!(dir = %self.path.display(), %error, "could not clean the work folder");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_split_in_consecutive_near_equal_chunks() {
+        assert_eq!(split_frames(4859, 3), [1620, 1620, 1619]);
+        assert_eq!(split_frames(10, 4), [3, 3, 2, 2]);
+        assert_eq!(split_frames(2, 5), [1, 1]);
+        assert_eq!(split_frames(1, 0), [1]);
+    }
+
+    #[test]
+    fn short_videos_and_other_codecs_use_fewer_chunks() {
+        let timeline = |seconds: u64| Timeline {
+            start: 0.0,
+            frames: seconds * 60,
+            fps: 60,
+            clock_rate: 1.0,
+        };
+        assert_eq!(
+            chunk_frames(Codec::H264, &timeline(81), Some(3)),
+            [1620, 1620, 1620]
+        );
+        assert_eq!(chunk_frames(Codec::H264, &timeline(5), Some(3)), [150, 150]);
+        assert_eq!(chunk_frames(Codec::H264, &timeline(1), Some(3)), [60]);
+        assert_eq!(chunk_frames(Codec::H264, &timeline(81), Some(1)), [4860]);
+        assert_eq!(chunk_frames(Codec::Hevc, &timeline(81), Some(3)), [4860]);
+        assert_eq!(chunk_frames(Codec::Av1, &timeline(81), None), [4860]);
     }
 }

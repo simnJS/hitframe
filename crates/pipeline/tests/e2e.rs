@@ -2,6 +2,8 @@
 //!
 //! * `demo_play_to_mp4`: the renderer's synthetic play, one second, at a small
 //!   size (skipped without ffmpeg or a GPU adapter).
+//! * `chunked_render_matches_a_single_session`: 6 s of it in 3 chunks, frame
+//!   by frame against one encoder session.
 //! * The SAD! replay tests are `#[ignore]`d (they need the beatmap set from
 //!   `./scripts/fetch-testdata.sh` and take a few seconds):
 //!   `cargo test --release -p osu-pipeline -- --ignored`.
@@ -140,6 +142,7 @@ fn demo_play_to_mp4() {
         work_dir: dir.join("work"),
         options,
         map_time_range: Some((first - 500.0, first + 500.0)),
+        chunks: None,
     };
     let (mut on_progress, seen) = progress_checker();
     let result = osu_pipeline::render_play(&play, &job, &mut on_progress, &AtomicBool::new(false));
@@ -168,6 +171,125 @@ fn demo_play_to_mp4() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The luma planes of every frame of `path` (`w`x`h`).
+fn decode_luma(path: &Path, w: usize, h: usize) -> Vec<Vec<u8>> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .expect("running ffmpeg");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len() % (w * h), 0);
+    out.stdout.chunks(w * h).map(<[u8]>::to_vec).collect()
+}
+
+/// Mean absolute difference of two frames.
+fn mad(a: &[u8], b: &[u8]) -> f64 {
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+#[test]
+fn chunked_render_matches_a_single_session() {
+    if !tools_available() {
+        eprintln!("skipped: ffmpeg / ffprobe not found");
+        return;
+    }
+    let dir = scratch("chunks");
+    let sim = demo::simulation();
+    let first = sim.first_object_time();
+    let play = Play {
+        sim: Arc::new(sim),
+        skin: Skin::builtin_arc(),
+        background: Some(demo::background(320, 180)),
+        beatmap_dir: None,
+        player_name: Some("e2e".into()),
+    };
+    let mut options = RenderOptions::default();
+    options.render.width = 320;
+    options.render.height = 180;
+    options.render.fps = 30;
+    // 6 s: 3 chunks of 60 frames.
+    let render = |name: &str, chunks: u64| {
+        let job = VideoJob {
+            output: dir.join(format!("{name}.mp4")),
+            thumbnail: Some(dir.join(format!("{name}.jpg"))),
+            stream_dir: None,
+            work_dir: dir.join(format!("work-{name}")),
+            options: options.clone(),
+            map_time_range: Some((first - 500.0, first + 5500.0)),
+            chunks: Some(chunks),
+        };
+        let (mut on_progress, seen) = progress_checker();
+        let summary =
+            osu_pipeline::render_play(&play, &job, &mut on_progress, &AtomicBool::new(false))?;
+        let seen = seen.borrow();
+        let last = seen.iter().rfind(|p| p.stage == Stage::Rendering).unwrap();
+        assert_eq!((last.frames_done, last.frames_total), (180, 180));
+        assert!(seen.windows(2).all(|w| w[0].fraction <= w[1].fraction));
+        anyhow::Ok((job, summary))
+    };
+    let (single, summary) = match render("single", 1) {
+        Err(e) if format!("{e:#}").contains("no GPU adapter") => {
+            eprintln!("skipped: {e:#}");
+            return;
+        }
+        r => r.unwrap(),
+    };
+    assert!(
+        !summary
+            .timings
+            .iter()
+            .any(|(name, _)| name.contains("chunk 1"))
+    );
+    let (chunked, summary) = render("chunked", 3).unwrap();
+    assert_eq!(summary.frames, 180);
+    assert!(
+        summary
+            .timings
+            .iter()
+            .any(|(name, _)| name == "chunk 2 (render + encode)"),
+        "{:?}",
+        summary.timings
+    );
+    for job in [&single, &chunked] {
+        check_video(&job.output, 320, 180, 30, 180);
+        let duration = num(&probe(&job.output)["format"]["duration"]);
+        assert!((duration - 6.0).abs() < 0.05, "{duration}");
+        assert!(job.thumbnail.as_ref().unwrap().exists());
+    }
+    // Every frame of the chunked video is the single session's frame at the
+    // same index (lossy encodings: close, and closer than its neighbours
+    // around the chunk boundaries).
+    let a = decode_luma(&single.output, 320, 180);
+    let b = decode_luma(&chunked.output, 320, 180);
+    assert_eq!((a.len(), b.len()), (180, 180));
+    for i in 0..180 {
+        let d = mad(&a[i], &b[i]);
+        assert!(d < 1.5, "frame {i} differs by {d}");
+    }
+    for i in [58, 59, 60, 61, 118, 119, 120, 121] {
+        let same = mad(&a[i], &b[i]);
+        for j in [i - 1, i + 1] {
+            let other = mad(&a[j], &b[i]);
+            assert!(
+                same < other,
+                "chunked frame {i}: {same} vs single frame {j}: {other}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn cancelled_render_leaves_no_output() {
     if !tools_available() {
@@ -192,6 +314,7 @@ fn cancelled_render_leaves_no_output() {
         work_dir: dir.join("work"),
         options,
         map_time_range: None,
+        chunks: None,
     };
     let cancel = AtomicBool::new(false);
     let mut on_progress = |p: &Progress| {
@@ -252,6 +375,7 @@ fn sad_replay_a_few_seconds() {
         work_dir: job.work_dir.clone(),
         options: job.options.clone(),
         map_time_range: Some((mid, mid + 4000.0 * play.sim.difficulty.clock_rate)),
+        chunks: None,
     };
     let summary = osu_pipeline::render_play(&play, &video, &mut |_| {}, &cancel).unwrap();
     assert_eq!(summary.frames, 240);
@@ -354,6 +478,7 @@ fn check_hitsound_sync(mut job: RenderJob) -> Vec<f64> {
         work_dir: job.work_dir.clone(),
         options: job.options.clone(),
         map_time_range: Some((start, end)),
+        chunks: None,
     };
     osu_pipeline::render_play(&play, &video, &mut |_| {}, &cancel).unwrap();
     let p = probe(&job.output);

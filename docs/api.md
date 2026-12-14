@@ -126,3 +126,18 @@ passes its `skin_id` to `POST /api/renders`.
 ### `GET /api/stats`
 
 `{"renders_total": 123, "renders_queued": 2, "renders_running": 1}`
+
+## osu! account link (operator, one time) — needed for score links
+
+osu!'s replay download endpoint (`GET /api/v2/scores/{id}/download`) needs a
+*user* token, not a client-credentials one. The operator links an osu! account
+once; the server then downloads replays with it, refreshing the token itself.
+
+- Env: `OSU_CLIENT_ID`, `OSU_CLIENT_SECRET` (an OAuth application created at
+  osu.ppy.sh → Settings → OAuth), `OSU_REDIRECT_URI` (default
+  `{PUBLIC_URL}/auth/osu/callback`, must match the application's callback URL),
+  optional `OSU_REPLAY_ADMIN_TOKEN` (required as `?token=` on the login route when set).
+- `GET /auth/osu/login` → redirect to osu! authorize (scope `public identify`).
+- `GET /auth/osu/callback?code&state` → stores the token pair in
+  `$OSU_REPLAY_DATA/osu_token.json`, shows the linked username.
+- Without a linked account, score links fail with `osu_api_not_configured`.

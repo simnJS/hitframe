@@ -1,3 +1,275 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>osu-replay</title></head>
-<body><h1>osu-replay</h1><p>Front-end coming soon.</p></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b10">
+  <meta name="description" content="Free, anonymous osu!standard replay renderer. Drop an .osr file or paste a score link and render up to 4K 240 fps with any skin.">
+  <title>osu-replay — Free osu! replay renderer</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/home.js"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/static/logo.svg" alt="" width="34" height="34">
+        <span class="brand-text">
+          <span class="brand-name" data-i18n="brand.name">osu-replay</span>
+        </span>
+      </a>
+      <div class="header-right">
+        <div id="header-stats" class="header-stats" hidden aria-label="Server activity"></div>
+        <a class="nav-link" href="#recent-section" data-i18n="nav.recent">Recent renders</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-badge" data-i18n="hero.badge">Free · No account · No watermark · Up to 4K 240 fps</div>
+      <h1 id="hero-title" class="hero-title" data-i18n="hero.title">Turn any osu! replay into crisp video</h1>
+      <p class="hero-subtitle" data-i18n="hero.subtitle">Drop an .osr file or paste an osu! score link. Every resolution, framerate, codec, and custom skin is open to everyone.</p>
+    </section>
+
+    <div id="progress-host" class="progress-host" hidden></div>
+
+    <section id="workbench-card" class="card workbench-card" aria-label="Replay upload and options">
+      <form id="upload-form" novalidate>
+        <!-- Dropzone -->
+        <div
+          id="replay-dropzone"
+          class="dropzone"
+          role="button"
+          tabindex="0"
+          aria-describedby="dropzone-hint"
+        >
+          <input id="replay-file-input" type="file" accept=".osr" hidden>
+
+          <div id="dropzone-empty" class="dropzone-body">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 16V4m0 0-4 4m4-4 4 4"/>
+                <path d="M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/>
+              </svg>
+            </div>
+            <p class="dropzone-title" data-i18n="upload.dropTitle">Drop your .osr replay here</p>
+            <p id="dropzone-hint" class="dropzone-sub" data-i18n="upload.dropSubtitle">or click to browse · osu!standard · max 10 MB</p>
+          </div>
+
+          <div id="dropzone-file" class="dropzone-selected" hidden>
+            <div class="file-pill">
+              <span class="file-badge mono">.OSR</span>
+              <div class="file-info">
+                <span id="dropzone-filename" class="file-name"></span>
+                <span id="dropzone-filesize" class="file-size mono"></span>
+              </div>
+              <button
+                id="clear-replay-btn"
+                type="button"
+                class="btn btn-ghost btn-xs"
+                data-i18n="upload.clearFile"
+              >Remove file</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Divider + link input -->
+        <div class="or-divider" aria-hidden="true">
+          <span data-i18n="upload.orDivider">or paste a link</span>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="replay-url" data-i18n="upload.urlLabel">Score or replay link</label>
+          <input
+            id="replay-url"
+            class="text-input"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            data-i18n-placeholder="upload.urlPlaceholder"
+            placeholder="https://osu.ppy.sh/scores/… or direct .osr URL"
+            aria-describedby="replay-url-hint"
+          >
+          <p id="replay-url-hint" class="field-hint" data-i18n="upload.urlHint">Supports osu.ppy.sh score URLs and direct links to .osr files.</p>
+        </div>
+
+        <!-- Beatmap .osz fallback prompt (shown on beatmap_not_found) -->
+        <div id="osz-panel" class="osz-panel" hidden>
+          <div class="osz-header">
+            <h2 class="osz-title" data-i18n="osz.title">Beatmap not found on mirrors</h2>
+            <p id="osz-description" class="osz-desc" data-i18n="osz.description"></p>
+          </div>
+          <div id="osz-dropzone" class="dropzone dropzone-compact" role="button" tabindex="0">
+            <input id="osz-file-input" type="file" accept=".osz,.zip" hidden>
+            <p class="dropzone-title" data-i18n="osz.dropTitle">Drop the .osz beatmap here</p>
+            <p class="dropzone-sub" data-i18n="osz.dropSubtitle">or click to browse · max 200 MB</p>
+            <p id="osz-filename" class="osz-selected-name mono" hidden></p>
+          </div>
+          <div class="osz-actions">
+            <button id="osz-retry-btn" type="button" class="btn btn-primary" data-i18n="osz.retry">Upload .osz &amp; render</button>
+            <button id="osz-cancel-btn" type="button" class="btn btn-ghost" data-i18n="osz.cancel">Dismiss</button>
+          </div>
+        </div>
+
+        <!-- Skin picker -->
+        <div class="section-divider"></div>
+
+        <div class="skin-row">
+          <div class="field-group skin-select-group">
+            <label class="field-label" for="skin-select" data-i18n="skin.label">Skin</label>
+            <select id="skin-select" class="select-input" disabled>
+              <option value="default" data-i18n="skin.loading">Loading skins…</option>
+            </select>
+          </div>
+          <div class="skin-upload-wrap">
+            <input id="skin-file-input" type="file" accept=".osk,.zip" hidden>
+            <button id="skin-upload-btn" type="button" class="btn btn-secondary" data-i18n="skin.uploadButton">Upload .osk</button>
+          </div>
+        </div>
+        <p id="skin-feedback" class="field-feedback" role="status" aria-live="polite" hidden></p>
+
+        <!-- Primary options -->
+        <div class="options-primary">
+          <div class="option-block">
+            <span class="field-label" id="res-label" data-i18n="options.resolution">Resolution</span>
+            <div id="resolution-group" class="segmented" role="group" aria-labelledby="res-label"></div>
+          </div>
+
+          <div class="option-block">
+            <span class="field-label" id="fps-label" data-i18n="options.fps">Framerate</span>
+            <div id="fps-group" class="segmented" role="group" aria-labelledby="fps-label"></div>
+          </div>
+        </div>
+
+        <div class="sliders-row">
+          <div class="slider-field">
+            <div class="slider-head">
+              <label class="field-label" for="opt-bg-dim" data-i18n="options.backgroundDim">Background dim</label>
+              <output id="val-bg-dim" class="slider-value mono" for="opt-bg-dim">80%</output>
+            </div>
+            <input id="opt-bg-dim" class="range-input" type="range" min="0" max="100" step="5" value="80">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-head">
+              <label class="field-label" for="opt-music-vol" data-i18n="options.musicVolume">Music volume</label>
+              <output id="val-music-vol" class="slider-value mono" for="opt-music-vol">60%</output>
+            </div>
+            <input id="opt-music-vol" class="range-input" type="range" min="0" max="100" step="5" value="60">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-head">
+              <label class="field-label" for="opt-hitsound-vol" data-i18n="options.hitsoundVolume">Hitsound volume</label>
+              <output id="val-hitsound-vol" class="slider-value mono" for="opt-hitsound-vol">60%</output>
+            </div>
+            <input id="opt-hitsound-vol" class="range-input" type="range" min="0" max="100" step="5" value="60">
+          </div>
+        </div>
+
+        <!-- Collapsible advanced options -->
+        <details id="advanced-options" class="advanced-panel">
+          <summary class="advanced-summary">
+            <span class="advanced-summary-title">
+              <span data-i18n="options.advancedToggle">Advanced options</span>
+              <span class="advanced-summary-sub" data-i18n="options.advancedSummary">Cursor, visuals, HUD elements, codec &amp; quality</span>
+            </span>
+            <span class="advanced-chevron" aria-hidden="true"></span>
+          </summary>
+
+          <div class="advanced-body">
+            <div class="advanced-grid">
+              <!-- Visuals & Gameplay -->
+              <div class="advanced-group">
+                <h3 class="group-heading" data-i18n="options.groupVisuals">Gameplay &amp; Visuals</h3>
+
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label class="field-label" for="opt-cursor-size" data-i18n="options.cursorSize">Cursor size</label>
+                    <output id="val-cursor-size" class="slider-value mono" for="opt-cursor-size">1.00×</output>
+                  </div>
+                  <input id="opt-cursor-size" class="range-input" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+                </div>
+
+                <div class="checkbox-list">
+                  <label class="check-row"><input id="opt-cursor-trail" type="checkbox" checked><span data-i18n="options.cursorTrail">Cursor trail</span></label>
+                  <label class="check-row"><input id="opt-beatmap-colors" type="checkbox" checked><span data-i18n="options.beatmapColors">Beatmap combo colours</span></label>
+                  <label class="check-row"><input id="opt-undim-breaks" type="checkbox" checked><span data-i18n="options.undimInBreaks">Undim during breaks</span></label>
+                  <label class="check-row"><input id="opt-hit-judgments" type="checkbox" checked><span data-i18n="options.hitJudgments">Show hit judgments</span></label>
+                  <label class="check-row"><input id="opt-hide-300s" type="checkbox"><span data-i18n="options.hide300s">Hide 300s</span></label>
+                  <label class="check-row"><input id="opt-follow-points" type="checkbox" checked><span data-i18n="options.followPoints">Follow points</span></label>
+                  <label class="check-row"><input id="opt-skip-intro" type="checkbox" checked><span data-i18n="options.skipIntro">Skip intro</span></label>
+                </div>
+              </div>
+
+              <!-- Encoding -->
+              <div class="advanced-group">
+                <h3 class="group-heading" data-i18n="options.groupEncoding">Video Encoding</h3>
+
+                <div class="field-group">
+                  <label class="field-label" for="opt-codec" data-i18n="options.codec">Codec</label>
+                  <select id="opt-codec" class="select-input"></select>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="opt-quality" data-i18n="options.quality">Quality</label>
+                  <select id="opt-quality" class="select-input"></select>
+                </div>
+
+                <label class="check-row"><input id="opt-hw-encoding" type="checkbox" checked><span data-i18n="options.hardwareEncoding">Hardware GPU encoding</span></label>
+              </div>
+            </div>
+
+            <!-- HUD Elements -->
+            <div class="advanced-group hud-group">
+              <div class="hud-header">
+                <h3 class="group-heading" data-i18n="options.groupHud">HUD Elements</h3>
+                <div class="hud-quick-actions">
+                  <button id="hud-all-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudAll">All on</button>
+                  <button id="hud-minimal-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudMinimal">Minimal</button>
+                </div>
+              </div>
+              <div id="hud-toggles" class="toggle-chip-grid"></div>
+            </div>
+
+            <div class="advanced-footer">
+              <button id="reset-options-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.resetDefaults">Reset defaults</button>
+            </div>
+          </div>
+        </details>
+
+        <!-- Error alert -->
+        <div id="form-error" class="alert alert-error" role="alert" hidden></div>
+
+        <!-- Submit -->
+        <div class="form-actions">
+          <button id="submit-btn" type="submit" class="btn btn-primary btn-lg" data-i18n="upload.submit">Render replay</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Recent renders -->
+    <section id="recent-section" class="recent-section" aria-labelledby="recent-heading">
+      <div class="section-header">
+        <h2 id="recent-heading" class="section-title" data-i18n="recent.heading">Recent renders</h2>
+      </div>
+      <div id="recent-status" class="recent-status" hidden></div>
+      <div id="recent-grid" class="recent-grid"></div>
+      <div class="recent-more-wrap">
+        <button id="recent-load-more" type="button" class="btn btn-secondary" hidden data-i18n="recent.loadMore">Load more</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p data-i18n="footer.note">Free, open, and anonymous osu!standard replay rendering. Not affiliated with osu! or ppy.</p>
+    </div>
+  </footer>
+</body>
+</html>

@@ -474,3 +474,173 @@ fn builtin_is_cached_and_complete_at_2x() {
         assert!(max_abs < 32000, "sound {name} is clipping (max {max_abs})");
     }
 }
+
+#[test]
+fn only_standard_elements_are_decoded_unless_asked() {
+    let png = encode_png(8, 8, [1, 2, 3, 255]);
+    let files: &[(&str, &[u8])] = &[
+        ("skin.ini", b"[Fonts]\nHitCirclePrefix: sprites/num\n"),
+        // osu!standard elements: decoded
+        ("hitcircle@2x.png", &png),
+        ("hit300-0.png", &png),
+        ("sliderb0.png", &png),
+        ("cursor.png", &png),
+        ("spinner-top.png", &png),
+        ("scorebar-bg.png", &png),
+        ("score-5.png", &png),
+        ("selection-mod-hidden.png", &png),
+        ("ranking-s-small.png", &png),
+        ("fonts/default-3.png", &png), // sub-folder: judged on the file name
+        ("sprites/num-7.png", &png),   // digit font named by skin.ini
+        // mania / taiko / catch / menu / other screens: skipped
+        ("mania-note1.png", &png),
+        ("mania-stage-left@2x.png", &png),
+        ("taiko-bigcircle.png", &png),
+        ("fruit-apple.png", &png),
+        ("lightingL.png", &png),
+        ("menu-back-12.png", &png),
+        ("play-skip-300.png", &png),
+        ("ranking-panel.png", &png),
+        ("pause-overlay.png", &png),
+        ("mode-mania.png", &png),
+        // sounds are never filtered
+        ("taiko-normal-hitclap.wav", b"RIFF.......WAVEfmt "),
+    ];
+    let zip_bytes = build_zip(files);
+
+    let skin = Skin::load_zip(Cursor::new(zip_bytes.clone())).unwrap();
+    for kept in [
+        "hitcircle",
+        "hit300-0",
+        "sliderb0",
+        "cursor",
+        "spinner-top",
+        "scorebar-bg",
+        "score-5",
+        "selection-mod-hidden",
+        "ranking-s-small",
+        "fonts/default-3",
+        "sprites/num-7",
+    ] {
+        assert!(skin.textures.contains_key(kept), "{kept} should be decoded");
+    }
+    for skipped in [
+        "mania-note1",
+        "mania-stage-left",
+        "taiko-bigcircle",
+        "fruit-apple",
+        "lightingl",
+        "menu-back-12",
+        "play-skip-300",
+        "ranking-panel",
+        "pause-overlay",
+        "mode-mania",
+    ] {
+        assert!(
+            !skin.textures.contains_key(skipped),
+            "{skipped} must not be decoded"
+        );
+    }
+    assert!(skin.sounds.contains_key("taiko-normal-hitclap"));
+
+    // `all_elements` decodes everything.
+    let all = Skin::load_zip_with(
+        Cursor::new(zip_bytes),
+        &osu_skin::LoadOptions { all_elements: true },
+    )
+    .unwrap();
+    for name in [
+        "mania-note1",
+        "taiko-bigcircle",
+        "menu-back-12",
+        "pause-overlay",
+    ] {
+        assert!(all.textures.contains_key(name), "{name} with all_elements");
+    }
+}
+
+#[test]
+fn empty_and_junk_placeholder_files_hide_elements_silently() {
+    let png_1x = encode_png(16, 16, [255, 0, 0, 255]);
+    let zip_bytes = build_zip(&[
+        // 0-byte textures hide the element (no fallback to the built-in one)
+        ("hit0.png", b""),
+        ("hit50@2x.png", b""),
+        ("hitcircleoverlay@2x.png", b"x"),
+        // empty @2x next to a real 1x: the real one is used
+        ("cursor@2x.png", b""),
+        ("cursor.png", &png_1x),
+        // 0-byte / tiny sounds mute the sound (no fallback to the built-in one)
+        ("normal-hitclap.wav", b""),
+        ("soft-hitnormal.ogg", b"junk"),
+    ]);
+    let skin = Skin::load_zip(Cursor::new(zip_bytes)).unwrap();
+
+    for (name, scale) in [("hit0", 1.0), ("hit50", 2.0), ("hitcircleoverlay", 2.0)] {
+        let tex = skin
+            .textures
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} kept"));
+        assert_eq!((tex.width(), tex.height()), (1, 1), "{name}");
+        assert_eq!(tex.scale, scale, "{name}");
+        assert_eq!(tex.image.get_pixel(0, 0).0[3], 0, "{name} is transparent");
+    }
+    let cursor = skin.texture("cursor").unwrap();
+    assert_eq!((cursor.width(), cursor.scale), (16, 1.0));
+
+    for name in ["normal-hitclap", "soft-hitnormal"] {
+        let wav = skin
+            .sounds
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} kept"));
+        assert!(
+            wav.starts_with(b"RIFF") && wav.len() < 64,
+            "{name} is a silent wav"
+        );
+    }
+}
+
+#[test]
+fn baked_builtin_matches_generator() {
+    // `assets/builtin.bin` must be regenerated after any change to the
+    // generators: `cargo run --release -p osu-skin --example bake_builtin`.
+    let generated = osu_skin::internal::generate_builtin();
+    let baked = Skin::builtin();
+    assert_eq!(generated.textures.len(), baked.textures.len());
+    assert_eq!(generated.sounds.len(), baked.sounds.len());
+    for (name, tex) in &generated.textures {
+        let b = baked
+            .textures
+            .get(name)
+            .unwrap_or_else(|| panic!("baked skin lacks {name}"));
+        assert_eq!(
+            (tex.width(), tex.height(), tex.scale),
+            (b.width(), b.height(), b.scale)
+        );
+        // Float maths may differ by an ulp across platforms: allow 1 level.
+        let worst = tex
+            .image
+            .as_raw()
+            .iter()
+            .zip(b.image.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 1,
+            "baked {name} is stale (max channel diff {worst})"
+        );
+    }
+    for (name, wav) in &generated.sounds {
+        assert_eq!(
+            wav.as_slice(),
+            baked.sound(name).unwrap(),
+            "baked sound {name} is stale"
+        );
+    }
+    assert_eq!(
+        generated.textures["sliderb"].image.as_raw(),
+        baked.textures["sliderb0"].image.as_raw()
+    );
+    assert!(osu_skin::internal::baked_blob().starts_with(b"OSKB"));
+}

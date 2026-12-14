@@ -16,10 +16,12 @@ use serde::{Deserialize, Serialize};
 
 pub use image::RgbaImage;
 
+mod bake;
 mod builtin;
 mod canvas;
 mod ini;
 mod loader;
+mod par;
 mod sounds;
 
 /// A decoded texture.
@@ -122,6 +124,33 @@ impl SkinIni {
     }
 }
 
+/// Regeneration of the pre-baked built-in skin (`assets/builtin.bin`); for the
+/// `bake_builtin` example and the freshness test only.
+#[doc(hidden)]
+pub mod internal {
+    /// Generate the built-in skin procedurally (slow, ~0.4 s).
+    pub fn generate_builtin() -> crate::Skin {
+        crate::builtin::generate_builtin_skin()
+    }
+    /// Serialize a generated skin into the `assets/builtin.bin` format.
+    pub fn bake(skin: &crate::Skin) -> Vec<u8> {
+        crate::bake::bake(skin)
+    }
+    /// The embedded `assets/builtin.bin`.
+    pub fn baked_blob() -> &'static [u8] {
+        crate::bake::BAKED
+    }
+}
+
+/// Options of [`Skin::load_with`].
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Decode every texture of the skin. By default only the elements an
+    /// osu!standard renderer uses are decoded (no mania / taiko / catch / menu
+    /// files, see `loader::Filter`), which is several times faster on big skins.
+    pub all_elements: bool,
+}
+
 /// A loaded skin. Lookups fall back to the built-in default skin.
 #[derive(Debug, Clone)]
 pub struct Skin {
@@ -139,13 +168,26 @@ pub struct Skin {
 
 impl Skin {
     /// Load a skin from a `.osk` / `.zip` archive or a folder.
+    ///
+    /// Only the elements an osu!standard renderer uses are decoded (see
+    /// [`LoadOptions`]); use [`Skin::load_with`] to decode everything.
     pub fn load(path: &Path) -> anyhow::Result<Skin> {
-        loader::load_skin(path)
+        loader::load_skin(path, &LoadOptions::default())
+    }
+
+    /// [`Skin::load`] with explicit [`LoadOptions`].
+    pub fn load_with(path: &Path, opts: &LoadOptions) -> anyhow::Result<Skin> {
+        loader::load_skin(path, opts)
     }
 
     /// Load a skin from any seekable `.osk` / `.zip` archive reader.
     pub fn load_zip<R: Read + Seek>(reader: R) -> anyhow::Result<Skin> {
-        loader::load_skin_from_zip(reader)
+        loader::load_skin_from_zip(reader, &LoadOptions::default())
+    }
+
+    /// [`Skin::load_zip`] with explicit [`LoadOptions`].
+    pub fn load_zip_with<R: Read + Seek>(reader: R, opts: &LoadOptions) -> anyhow::Result<Skin> {
+        loader::load_skin_from_zip(reader, opts)
     }
 
     /// The built-in default skin (generated at `@2x`, cached, no third-party assets).

@@ -45,6 +45,7 @@ fn options(output: &Path, hardware: bool) -> VideoOptions {
         codec: Codec::H264,
         quality: Quality::Standard,
         hardware,
+        stream_dir: None,
         output: output.into(),
     }
 }

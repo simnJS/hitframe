@@ -252,3 +252,41 @@ two sides of the joins, and continued playback after the final seek.
 Direct Rust NVENC SDK bindings or CUDA interop could remove more of the
 host-side staging and upload costs. The GPU-to-NVENC investigation is
 tracked separately.
+
+## Progressive playback
+
+Set `VideoOptions.stream_dir` to enable `stream.m3u8`. FFmpeg tees the
+same encoded packets to an EVENT HLS stream and a temporary video-only MP4.
+HLS uses fMP4 media, a forced keyframe each second, and AAC from the mixed
+track when provided. The final faststart MP4 stream-copies the video and
+muxes AAC against the exact submitted frame count. AAC is encoded for
+each output, so the final mux can pad or trim the full track independently
+of live segment timing. [FFmpeg muxer documentation](https://ffmpeg.org/ffmpeg-formats.html#hls-2)
+
+For parallel renders, schedule the first sink first so it can produce
+the first segment immediately. The publisher follows the earliest
+unfinished chunk and atomically appends its completed segments. Later
+chunks can encode concurrently and wait on disk for any gaps. Their
+fMP4 timestamps carry the chunk's start offset, and the playlist includes
+a discontinuity and new init section at each join. The publisher adds
+`#EXT-X-ENDLIST` after the final MP4 is ready.
+
+`cargo run --release -p osu-encode --example live_throughput` alternates
+HLS off and on for three trials per case. The workload is the byte-pattern
+fixture at 60 fps with 480 frames per NVENC session and a mixed stereo
+track. Throughput includes startup and the final mux. The tail measures
+from the last submitted frame to the completed MP4 and playlist.
+
+| Output | NVENC sessions | MP4 only fps | HLS + MP4 fps | MP4 tail | HLS + MP4 tail |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p60 | 1 | 433.0 | 422.6 | 0.429 s | 0.429 s |
+| 1080p60 | 3 | 683.4 | 683.3 | 0.792 s | 0.789 s |
+| 4K60 | 1 | 172.4 | 171.0 | 0.560 s | 0.565 s |
+| 4K60 | 3 | 284.7 → 357.6 | 346.4 → 376.0 | 0.780 → 0.924 s | 0.780 → 0.813 s |
+
+HLS reduced the single-session medians by 2.4% at 1080p and 0.8% at 4K.
+Three-session 1080p FPS and finish time were effectively unchanged.
+The three-session 4K sample ranges overlapped on both sweeps and the
+medians varied between sweeps. The measurements show no consistent
+finish penalty. Video is encoded once, with extra storage for the live
+segments until the server expires them.

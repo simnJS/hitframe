@@ -497,12 +497,11 @@ fn render_video(
         quality: options.quality,
         hardware: options.hardware_encoding,
         output: job.output.clone(),
+        // The encoder publishes the live stream there (playlist, init and
+        // media segments, ENDLIST once the MP4 is written): chunk by chunk,
+        // in timeline order, each listed as soon as the chunks before it are.
+        stream_dir: job.stream_dir.clone(),
     };
-    if job.stream_dir.is_some() {
-        // TODO(stream): set `stream_dir` in the literal above once osu-encode
-        // has it (605a9349); both encoders below then publish the stream.
-        tracing::warn!("live HLS stream requested, but this osu-encode cannot publish one yet");
-    }
     let chunks = chunk_frames(options.codec, &timeline, job.chunks);
 
     // The audio is mixed and the encoder started (it needs the mixed track)

@@ -49,6 +49,7 @@ fn main() -> Result<()> {
                 codec: Codec::H264,
                 quality: Quality::Standard,
                 hardware: true,
+                stream_dir: None,
                 output: output_dir.join(format!("{height}p-{fps}-{format}-{sessions}.mp4")),
             };
             let mut timings = [

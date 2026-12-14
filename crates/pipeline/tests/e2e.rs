@@ -3,7 +3,8 @@
 //! * `demo_play_to_mp4`: the renderer's synthetic play, one second, at a small
 //!   size (skipped without ffmpeg or a GPU adapter).
 //! * `chunked_render_matches_a_single_session`: 6 s of it in 3 chunks, frame
-//!   by frame against one encoder session.
+//!   by frame against one encoder session; `chunked_render_publishes_a_live_stream`:
+//!   the same with a live HLS stream.
 //! * The SAD! replay tests are `#[ignore]`d (they need the beatmap set from
 //!   `./scripts/fetch-testdata.sh` and take a few seconds):
 //!   `cargo test --release -p osu-pipeline -- --ignored`.
@@ -290,6 +291,66 @@ fn chunked_render_matches_a_single_session() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Check the finished live stream in `dir`: a complete EVENT playlist
+/// (ENDLIST), one chapter per chunk, `frames` video frames and audio.
+fn check_stream(dir: &Path, frames: u64, chunks: usize) {
+    let playlist = std::fs::read_to_string(dir.join("stream.m3u8")).unwrap();
+    let lines: Vec<&str> = playlist.lines().collect();
+    assert_eq!(lines.first(), Some(&"#EXTM3U"), "{playlist}");
+    assert!(lines.contains(&"#EXT-X-PLAYLIST-TYPE:EVENT"), "{playlist}");
+    assert_eq!(lines.last(), Some(&"#EXT-X-ENDLIST"), "{playlist}");
+    let count = |tag: &str| lines.iter().filter(|l| l.starts_with(tag)).count();
+    assert_eq!(count("#EXT-X-MAP:"), chunks, "{playlist}");
+    assert_eq!(count("#EXT-X-DISCONTINUITY"), chunks - 1, "{playlist}");
+    assert!(count("#EXTINF:") >= chunks, "{playlist}");
+    let p = probe(&dir.join("stream.m3u8"));
+    let v = stream(&p, "video");
+    assert_eq!(v["codec_name"], "h264", "{v}");
+    assert_eq!(num(&v["nb_read_frames"]) as u64, frames, "{v}");
+    assert_eq!(stream(&p, "audio")["codec_name"], "aac");
+}
+
+#[test]
+fn chunked_render_publishes_a_live_stream() {
+    if !tools_available() {
+        eprintln!("skipped: ffmpeg / ffprobe not found");
+        return;
+    }
+    let dir = scratch("stream");
+    let sim = demo::simulation();
+    let first = sim.first_object_time();
+    let play = Play {
+        sim: Arc::new(sim),
+        skin: Skin::builtin_arc(),
+        background: Some(demo::background(320, 180)),
+        beatmap_dir: None,
+        player_name: Some("e2e".into()),
+    };
+    let mut options = RenderOptions::default();
+    options.render.width = 320;
+    options.render.height = 180;
+    options.render.fps = 30;
+    let job = VideoJob {
+        output: dir.join("video.mp4"),
+        thumbnail: None,
+        stream_dir: Some(dir.join("stream")),
+        work_dir: dir.join("work"),
+        options,
+        map_time_range: Some((first - 500.0, first + 5500.0)),
+        chunks: Some(3),
+    };
+    match osu_pipeline::render_play(&play, &job, &mut |_| {}, &AtomicBool::new(false)) {
+        Err(e) if format!("{e:#}").contains("no GPU adapter") => {
+            eprintln!("skipped: {e:#}");
+            return;
+        }
+        r => assert_eq!(r.unwrap().frames, 180),
+    }
+    check_video(&job.output, 320, 180, 30, 180);
+    check_stream(&dir.join("stream"), 180, 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn cancelled_render_leaves_no_output() {
     if !tools_available() {
@@ -396,6 +457,40 @@ fn sad_replay_a_few_seconds() {
     assert!(mean > -40.0, "audio too quiet: mean volume {mean} dB");
     let thumb = image::open(job.thumbnail.as_ref().unwrap()).unwrap();
     assert_eq!((thumb.width(), thumb.height()), (1280, 720));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The whole SAD! play at 1080p60 with a live stream: the playlist lists
+/// segments while frames are still rendering, and ends complete.
+#[test]
+#[ignore = "needs testdata/cache/757410.osz (./scripts/fetch-testdata.sh); slow"]
+fn sad_replay_streams_while_rendering() {
+    let (mut job, dir) = sad_job("sad-stream");
+    let stream_dir = dir.join("stream");
+    job.stream_dir = Some(stream_dir.clone());
+    let playlist = stream_dir.join("stream.m3u8");
+    // Frames done when the playlist first listed a segment.
+    let mut listed_at = None;
+    let mut on_progress = |p: &Progress| {
+        if listed_at.is_none()
+            && std::fs::read_to_string(&playlist).is_ok_and(|s| s.contains("#EXTINF:"))
+        {
+            listed_at = Some((p.stage, p.frames_done, p.frames_total));
+        }
+    };
+    let summary = osu_pipeline::render(&job, &mut on_progress, &AtomicBool::new(false)).unwrap();
+    let (stage, done, total) = listed_at.expect("the playlist never listed a segment");
+    assert_eq!(stage, Stage::Rendering);
+    assert!(
+        done < total / 2,
+        "first segment listed at frame {done} of {total}"
+    );
+    eprintln!(
+        "first segment listed at frame {done} of {total}; render {:.2} s",
+        summary.elapsed_s
+    );
+    check_video(&job.output, 1920, 1080, 60, summary.frames);
+    check_stream(&stream_dir, summary.frames, 3);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

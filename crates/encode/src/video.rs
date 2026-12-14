@@ -11,7 +11,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use crate::{Codec, Quality, VideoOptions, ffmpeg, frame_pipe};
+use crate::{
+    Codec, Quality, VideoOptions, ffmpeg, frame_pipe,
+    hls::{LiveChapter, LiveFiles, LiveStream},
+};
 
 const FRAME_BUFFERS: usize = 3;
 
@@ -24,13 +27,15 @@ pub struct VideoEncoder {
     child: Child,
     writer: Option<JoinHandle<frame_pipe::WriteResult>>,
     stderr: Option<JoinHandle<io::Result<String>>>,
-    audio: Option<AudioMux>,
+    mux: Option<FinalMux>,
+    live: Option<LiveStream>,
 }
 
-struct AudioMux {
+struct FinalMux {
     dir: tempfile::TempDir,
+    video: PathBuf,
     output: PathBuf,
-    audio: PathBuf,
+    audio: Option<PathBuf>,
     fps: u32,
     frames: u64,
 }
@@ -41,34 +46,53 @@ impl VideoEncoder {
     pub fn start(opts: &VideoOptions, audio: Option<&Path>) -> Result<Self> {
         let frame_bytes = frame_bytes(opts)?;
         let encoder = Encoder::select(opts)?;
-        let Some(audio) = audio else {
+        if audio.is_none() && opts.stream_dir.is_none() {
             return Self::spawn(
                 video_command(opts, encoder, OutputKind::Final)?,
                 frame_bytes,
                 encoder,
             );
-        };
+        }
         let output = std::path::absolute(&opts.output)?;
-        let audio = std::path::absolute(audio)?;
+        let audio = audio.map(std::path::absolute).transpose()?;
         let parent = output.parent().context("output path has no parent")?;
         let dir = tempfile::Builder::new()
             .prefix(".osu-encode-")
             .tempdir_in(parent)
             .context("creating temporary directory for video mux")?;
+        let live = opts
+            .stream_dir
+            .as_deref()
+            .map(|root| LiveStream::start(root, 1))
+            .transpose()?;
         let mut video_opts = opts.clone();
-        video_opts.output = dir.path().join("video.mp4");
+        let kind = if let Some(live) = &live {
+            video_opts.output = live.files.work_dir().join(LiveFiles::video_name(0));
+            OutputKind::Live(LiveChapter {
+                files: &live.files,
+                index: 0,
+                audio: audio.as_deref(),
+                start_frame: 0,
+                frames: None,
+            })
+        } else {
+            video_opts.output = dir.path().join("video.mp4");
+            OutputKind::MuxInput
+        };
         let mut process = Self::spawn(
-            video_command(&video_opts, encoder, OutputKind::MuxInput)?,
+            video_command(&video_opts, encoder, kind)?,
             frame_bytes,
             encoder,
         )?;
-        process.audio = Some(AudioMux {
+        process.mux = Some(FinalMux {
             dir,
+            video: video_opts.output,
             output,
             audio,
             fps: opts.fps,
             frames: 0,
         });
+        process.live = live;
         Ok(process)
     }
 
@@ -76,9 +100,14 @@ impl VideoEncoder {
         opts: &VideoOptions,
         frame_bytes: usize,
         encoder: Encoder,
+        live: Option<LiveChapter<'_>>,
     ) -> Result<Self> {
         Self::spawn(
-            video_command(opts, encoder, OutputKind::Chunk)?,
+            video_command(
+                opts,
+                encoder,
+                live.map_or(OutputKind::Chunk, OutputKind::Live),
+            )?,
             frame_bytes,
             encoder,
         )
@@ -108,7 +137,8 @@ impl VideoEncoder {
             child,
             writer: None,
             stderr: None,
-            audio: None,
+            mux: None,
+            live: None,
         };
         process.stderr = Some(
             thread::Builder::new()
@@ -139,8 +169,8 @@ impl VideoEncoder {
             buf.clear();
             buf.extend_from_slice(frame);
             if frames.send(buf).is_ok() {
-                if let Some(audio) = &mut self.audio {
-                    audio.frames += 1;
+                if let Some(mux) = &mut self.mux {
+                    mux.frames += 1;
                 }
                 return Ok(());
             }
@@ -153,8 +183,11 @@ impl VideoEncoder {
     /// Close the input, verify encoding succeeded, and mux any supplied audio.
     pub fn finish(mut self) -> Result<()> {
         self.wait()?;
-        if let Some(audio) = self.audio.take() {
-            audio.finish()?;
+        if let Some(mux) = self.mux.take() {
+            mux.finish()?;
+        }
+        if let Some(live) = self.live.take() {
+            live.finish()?;
         }
         Ok(())
     }
@@ -212,13 +245,13 @@ impl Drop for VideoEncoder {
     }
 }
 
-impl AudioMux {
+impl FinalMux {
     fn finish(self) -> Result<()> {
         let mut cmd = ffmpeg::command();
-        cmd.arg("-i").arg(self.dir.path().join("video.mp4"));
+        cmd.arg("-i").arg(&self.video);
         map_video_audio(
             &mut cmd,
-            Some(&self.audio),
+            self.audio.as_deref(),
             video_micros(self.frames, self.fps),
         )?;
         publish_mp4(cmd, &self.dir.path().join("mux.mp4"), &self.output)
@@ -412,13 +445,15 @@ impl Encoder {
     }
 }
 
-enum OutputKind {
+#[derive(Clone, Copy)]
+enum OutputKind<'a> {
     Final,
     MuxInput,
     Chunk,
+    Live(LiveChapter<'a>),
 }
 
-fn video_command(opts: &VideoOptions, encoder: Encoder, output: OutputKind) -> Result<Command> {
+fn video_command(opts: &VideoOptions, encoder: Encoder, output: OutputKind<'_>) -> Result<Command> {
     let mut cmd = ffmpeg::command();
     cmd.args([
         "-y",
@@ -431,7 +466,12 @@ fn video_command(opts: &VideoOptions, encoder: Encoder, output: OutputKind) -> R
     .arg(format!("{}x{}", opts.width, opts.height))
     .arg("-r")
     .arg(opts.fps.to_string())
-    .args(["-i", "pipe:0", "-map", "0:v:0"]);
+    .args(["-i", "pipe:0"]);
+    if let OutputKind::Live(chapter) = output {
+        chapter.map_input(&mut cmd, opts.fps);
+    } else {
+        cmd.args(["-map", "0:v:0"]);
+    }
     // Tag the frames as well as the stream. Some encoders take their
     // color metadata from the first filtered frame.
     const BT709: &str =
@@ -468,6 +508,23 @@ fn video_command(opts: &VideoOptions, encoder: Encoder, output: OutputKind) -> R
             // Independent GOPs with no frame reordering at the stream-copy boundary.
             cmd.args(["-bf", "0", "-video_track_timescale"])
                 .arg(opts.fps.to_string());
+        }
+        OutputKind::Live(chapter) => {
+            cmd.args(["-flags", "+global_header+cgop", "-bf", "0", "-g"])
+                .arg(opts.fps.to_string())
+                .arg("-force_key_frames")
+                .arg(format!("expr:gte(n,n_forced*{})", opts.fps));
+            if matches!(encoder, Encoder::Nvenc(_)) {
+                cmd.args(["-forced-idr", "1"]);
+            }
+            chapter.files.append_mux(
+                &mut cmd,
+                chapter.index,
+                opts.fps,
+                chapter.start_frame,
+                chapter.audio.is_some(),
+            );
+            return Ok(cmd);
         }
     }
     cmd.args(["-f", "mp4"])
@@ -536,6 +593,7 @@ mod tests {
             codec,
             quality: Quality::Standard,
             hardware: false,
+            stream_dir: None,
             output: "video.mp4".into(),
         }
     }

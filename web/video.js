@@ -8,7 +8,8 @@
  */
 
 import { ApiError, fetchRender } from '/static/api.js';
-import { formatApiError, t } from '/static/i18n.js';
+import { applyStaticStrings, formatApiError, setupLangSwitch, t } from '/static/i18n.js';
+import { approachRing, icon } from '/static/icons.js';
 import {
   clearChildren,
   el,
@@ -16,6 +17,7 @@ import {
   formatBeatmapHeading,
   formatBytes,
   formatDate,
+  formatDecimal,
   formatDuration,
   formatNumber,
   formatPp,
@@ -30,12 +32,6 @@ function qs(selector) {
   return document.querySelector(selector);
 }
 
-function applyStaticStrings() {
-  for (const node of document.querySelectorAll('[data-i18n]')) {
-    node.textContent = t(node.dataset.i18n);
-  }
-}
-
 function extractRenderId() {
   const match = window.location.pathname.match(/^\/v\/([^/?#]+)\/?$/);
   if (match && match[1]) {
@@ -48,31 +44,6 @@ function extractRenderId() {
   const params = new URLSearchParams(window.location.search);
   return params.get('id');
 }
-
-function svgIcon(pathD) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 20 20');
-  svg.setAttribute('width', '18');
-  svg.setAttribute('height', '18');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(ns, 'path');
-  path.setAttribute('d', pathD);
-  svg.appendChild(path);
-  return svg;
-}
-
-const ICONS = {
-  download: 'M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12',
-  replay: 'M4.5 10a5.5 5.5 0 1 0 1.4-3.65M4.5 4.5v2.75h2.75',
-  external: 'M11 4h5v5m0-5-7 7M8.5 5.5H5a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 5 16.5h8a1.5 1.5 0 0 0 1.5-1.5v-3.5',
-  link: 'M8.5 11.5l3-3m-4.8 5.2a3 3 0 0 1 0-4.24l1.4-1.4a3 3 0 0 1 4.24 0m-1.4-2.84a3 3 0 0 1 4.24 0l1.4 1.4a3 3 0 0 1 0 4.24l-1.4 1.4a3 3 0 0 1-4.24 0',
-};
 
 async function copyToClipboard(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -91,14 +62,20 @@ async function copyToClipboard(text) {
   if (!ok) throw new Error('copy failed');
 }
 
+function loadingRing() {
+  const ring = approachRing(40);
+  ring.element.classList.add('is-looping');
+  return ring.element;
+}
+
 function renderNotFound(host) {
   document.title = t('share.pageTitleNotFound');
   clearChildren(host);
   host.appendChild(
     el(
       'section',
-      { class: 'card state-card' },
-      el('div', { class: 'state-code mono' }, '404'),
+      { class: 'state-card' },
+      el('p', { class: 'state-code mono' }, '404'),
       el('h1', { class: 'state-title' }, t('share.notFoundTitle')),
       el('p', { class: 'state-body' }, t('share.notFoundBody')),
       el('div', { class: 'state-actions' }, el('a', { class: 'btn btn-primary', href: '/' }, t('share.backHome'))),
@@ -109,8 +86,8 @@ function renderNotFound(host) {
 function renderFailed(host, data) {
   const beatmapHeading = formatBeatmapHeading(data?.beatmap);
   document.title = beatmapHeading
-    ? `${beatmapHeading} — ${t('brand.name')}`
-    : `${t('share.failedTitle')} — ${t('brand.name')}`;
+    ? `${beatmapHeading} · ${t('brand.name')}`
+    : `${t('share.failedTitle')} · ${t('brand.name')}`;
 
   clearChildren(host);
   const summaryParts = [];
@@ -120,8 +97,7 @@ function renderFailed(host, data) {
   host.appendChild(
     el(
       'section',
-      { class: 'card state-card' },
-      el('span', { class: 'status-pill status-failed' }, t('status.failed')),
+      { class: 'state-card' },
       el('h1', { class: 'state-title' }, t('share.failedTitle')),
       summaryParts.length > 0 ? el('p', { class: 'state-subtitle' }, summaryParts.join(' · ')) : null,
       el('div', { class: 'alert alert-error', role: 'alert' }, formatApiError(data?.error) || t('share.failedFallback')),
@@ -133,8 +109,8 @@ function renderFailed(host, data) {
 function renderInProgress(host, renderId, initialData) {
   const heading = formatBeatmapHeading(initialData?.beatmap);
   document.title = heading
-    ? `${t('status.rendering')}: ${heading} — ${t('brand.name')}`
-    : `${t('status.rendering')} — ${t('brand.name')}`;
+    ? `${t('status.rendering')}: ${heading} · ${t('brand.name')}`
+    : `${t('status.rendering')} · ${t('brand.name')}`;
 
   clearChildren(host);
   if (activeProgress) {
@@ -194,14 +170,14 @@ function renderDone(host, data, livePlayer = null) {
   const stats = result.stats || {};
 
   const artist = beatmap.artist || '';
-  const title = beatmap.title || 'Unknown Beatmap';
+  const title = beatmap.title || '';
   const version = beatmap.version || '';
-  const player = replay.player_name || 'Unknown';
+  const player = replay.player_name || t('recent.unknownPlayer');
 
   if (artist && title && version) {
     document.title = t('share.pageTitle', { artist, title, version, player });
   } else {
-    document.title = `${formatBeatmapHeading(beatmap) || player} — ${t('brand.name')}`;
+    document.title = `${formatBeatmapHeading(beatmap) || player} · ${t('brand.name')}`;
   }
 
   const videoUrl = data.video_url || `/media/${encodeURIComponent(data.id)}.mp4`;
@@ -224,171 +200,144 @@ function renderDone(host, data, livePlayer = null) {
   );
   const playerStage = livePlayer ? livePlayer.element : el('div', { class: 'player-stage' }, videoEl);
 
-  // 2. Action bar
+  // 2. Side panel: the play, the actions, the score
   const copyLabel = el('span', null, t('share.copyLink'));
   const copyBtn = el(
     'button',
     {
       type: 'button',
-      class: 'btn btn-secondary',
+      class: 'btn btn-quiet',
       id: 'copy-link-btn',
       onClick: async () => {
         try {
           await copyToClipboard(absoluteShareUrl);
           copyLabel.textContent = t('share.copiedLink');
-          copyBtn.classList.add('is-copied');
-          setTimeout(() => {
-            copyLabel.textContent = t('share.copyLink');
-            copyBtn.classList.remove('is-copied');
-          }, 2200);
         } catch {
           copyLabel.textContent = t('share.copyFailed');
-          setTimeout(() => {
-            copyLabel.textContent = t('share.copyLink');
-          }, 2200);
         }
+        setTimeout(() => {
+          copyLabel.textContent = t('share.copyLink');
+        }, 2200);
       },
     },
-    svgIcon(ICONS.link),
+    icon('link'),
     copyLabel,
   );
 
-  const actionButtons = [
-    el(
-      'a',
-      { class: 'btn btn-primary', href: videoUrl, download: `${data.id}.mp4` },
-      svgIcon(ICONS.download),
-      el('span', null, t('share.downloadVideo')),
-    ),
-    el(
-      'a',
-      { class: 'btn btn-secondary', href: replayUrl, download: true },
-      svgIcon(ICONS.replay),
-      el('span', null, t('share.downloadReplay')),
-    ),
-  ];
-
-  if (data.beatmap_url) {
-    actionButtons.push(
-      el(
-        'a',
-        {
-          class: 'btn btn-secondary',
-          href: data.beatmap_url,
-          target: '_blank',
-          rel: 'noopener noreferrer',
-        },
-        svgIcon(ICONS.external),
-        el('span', null, t('share.openBeatmap')),
-      ),
-    );
-  }
-  actionButtons.push(copyBtn);
-
-  const actionBar = el('div', { class: 'share-actions' }, ...actionButtons);
-
-  // 3. Play header (beatmap + mapper + stars + player + mods + grade)
   const grade = normalizeGrade(result.grade);
   const starsText = formatStars(beatmap.stars);
   const mods = Array.isArray(replay.mods) ? replay.mods : [];
   const playedDate = formatDate(replay.played_at || data.created_at);
+  const headingText = formatBeatmapHeading(beatmap) || player;
 
-  const headingText = formatBeatmapHeading(beatmap) || title;
+  const mapSub = [];
+  if (beatmap.creator) mapSub.push(t('share.mappedBy', { creator: beatmap.creator }));
+  if (starsText) mapSub.push(starsText);
 
-  const mapSubItems = [];
-  if (beatmap.creator) {
-    mapSubItems.push(el('span', null, t('share.mappedBy', { creator: beatmap.creator })));
-  }
-  if (starsText) {
-    mapSubItems.push(el('span', { class: 'star-pill mono' }, starsText));
-  }
+  const byLine = [
+    t('share.playedBy', { player }),
+    mods.length > 0 ? mods.join('') : t('share.noMods'),
+    playedDate,
+  ].filter(Boolean);
 
-  const modChips = mods.length > 0
-    ? mods.map((m) => el('span', { class: 'mod-chip' }, m))
-    : [el('span', { class: 'mod-chip mod-chip-nm' }, t('share.noMods'))];
-
-  const playMetaRow = el(
-    'div',
-    { class: 'play-player-row' },
-    el('span', { class: 'play-player-name' }, t('share.playedBy', { player })),
-    el('span', { class: 'mod-list' }, ...modChips),
-    playedDate ? el('span', { class: 'play-date' }, playedDate) : null,
-  );
-
-  const headerCard = el(
-    'section',
-    { class: 'card play-header-card' },
-    grade
-      ? el('div', { class: `grade-badge grade-lg ${grade.cls}`, title: grade.title, 'aria-label': `Grade ${grade.title}` }, grade.label)
-      : null,
-    el(
-      'div',
-      { class: 'play-header-main' },
-      el('h1', { class: 'play-title' }, headingText),
-      mapSubItems.length > 0 ? el('div', { class: 'play-map-sub' }, ...mapSubItems) : null,
-      playMetaRow,
-    ),
-  );
-
-  // 4. Stats & Judgments
   const accVal = typeof stats.accuracy === 'number' ? stats.accuracy : replay.accuracy;
   const maxComboVal = typeof stats.max_combo === 'number' ? stats.max_combo : replay.max_combo;
   const scoreVal = typeof replay.score === 'number' ? replay.score : stats.score;
+
+  const figure = (label, value, cls = '') => el(
+    'div',
+    { class: `score-figure ${cls}`.trim() },
+    el('dt', null, label),
+    el('dd', { class: 'mono' }, value),
+  );
+
+  const side = el(
+    'section',
+    { class: 'side-panel share-side' },
+    el(
+      'div',
+      { class: 'play-head' },
+      grade
+        ? el('span', { class: `grade grade-lg ${grade.cls}`, title: t('share.grade', { grade: grade.title }), role: 'img', 'aria-label': t('share.grade', { grade: grade.title }) }, grade.label)
+        : null,
+      el(
+        'div',
+        { class: 'play-head-text' },
+        el('h1', { class: 'play-title' }, headingText),
+        mapSub.length > 0 ? el('p', { class: 'play-sub' }, mapSub.join(' · ')) : null,
+      ),
+    ),
+    el('p', { class: 'play-by' }, byLine.join(' · ')),
+    el(
+      'dl',
+      { class: 'score-figures' },
+      figure(t('share.statPp'), typeof result.pp === 'number' ? formatPp(result.pp) : '—', 'is-key'),
+      figure(t('share.statAccuracy'), formatAccuracy(accVal)),
+      figure(t('share.statCombo'), typeof maxComboVal === 'number' ? `${formatNumber(maxComboVal)}×` : '—'),
+      figure(t('share.statScore'), formatNumber(scoreVal)),
+    ),
+    el(
+      'div',
+      { class: 'share-actions' },
+      el(
+        'a',
+        { class: 'btn btn-primary', href: videoUrl, download: `${data.id}.mp4` },
+        icon('download'),
+        el('span', null, t('share.downloadVideo')),
+      ),
+      copyBtn,
+    ),
+    el(
+      'p',
+      { class: 'share-links' },
+      el('a', { class: 'quiet-link', href: replayUrl, download: true }, icon('file'), el('span', null, t('share.downloadReplay'))),
+      data.beatmap_url
+        ? el(
+          'a',
+          { class: 'quiet-link', href: data.beatmap_url, target: '_blank', rel: 'noopener noreferrer' },
+          icon('external'),
+          el('span', null, t('share.openBeatmap')),
+        )
+        : null,
+    ),
+  );
+
+  // 3. Below: hit results and how the video was made
   const n300 = typeof stats.n300 === 'number' ? stats.n300 : (replay.n300 ?? 0);
   const n100 = typeof stats.n100 === 'number' ? stats.n100 : (replay.n100 ?? 0);
   const n50 = typeof stats.n50 === 'number' ? stats.n50 : (replay.n50 ?? 0);
   const nmiss = typeof stats.nmiss === 'number' ? stats.nmiss : (replay.nmiss ?? 0);
-
-  const statTiles = [
-    { label: t('share.statPp'), value: typeof result.pp === 'number' ? formatPp(result.pp) : '—', accent: true },
-    { label: t('share.statAccuracy'), value: formatAccuracy(accVal) },
-    { label: t('share.statCombo'), value: typeof maxComboVal === 'number' ? `${formatNumber(maxComboVal)}x` : '—' },
-    { label: t('share.statScore'), value: formatNumber(scoreVal) },
+  const totalHits = Math.max(1, n300 + n100 + n50 + nmiss);
+  const judgments = [
+    ['300', t('share.j300'), n300],
+    ['100', t('share.j100'), n100],
+    ['50', t('share.j50'), n50],
+    ['miss', t('share.jMiss'), nmiss],
   ];
 
-  const statsGrid = el(
-    'dl',
-    { class: 'score-stats-grid' },
-    ...statTiles.map((s) =>
-      el(
+  const judgmentBlock = el(
+    'section',
+    { class: 'judgments', 'aria-label': t('share.judgmentsAria') },
+    el(
+      'div',
+      { class: 'judgment-bar', 'aria-hidden': 'true' },
+      ...judgments.filter(([, , n]) => n > 0).map(([k, , n]) => el('span', { class: `j-seg j-${k}`, style: `flex-grow:${n / totalHits}` })),
+    ),
+    el(
+      'dl',
+      { class: 'judgment-list' },
+      ...judgments.map(([k, label, n]) => el(
         'div',
-        { class: s.accent ? 'score-stat-tile is-accent' : 'score-stat-tile' },
-        el('dt', { class: 'metric-label' }, s.label),
-        el('dd', { class: 'score-stat-value mono' }, s.value),
-      ),
+        { class: 'judgment-item' },
+        el('dt', null, el('span', { class: `j-dot j-${k}`, 'aria-hidden': 'true' }), label),
+        el('dd', { class: 'mono' }, formatNumber(n)),
+      )),
     ),
   );
 
-  const totalHits = Math.max(1, n300 + n100 + n50 + nmiss);
-  const jBar = el(
-    'div',
-    { class: 'judgment-bar', 'aria-hidden': 'true' },
-    el('span', { class: 'j-seg j-300', style: `width:${(n300 / totalHits) * 100}%` }),
-    el('span', { class: 'j-seg j-100', style: `width:${(n100 / totalHits) * 100}%` }),
-    el('span', { class: 'j-seg j-50', style: `width:${(n50 / totalHits) * 100}%` }),
-    el('span', { class: 'j-seg j-miss', style: `width:${(nmiss / totalHits) * 100}%` }),
-  );
-
-  const judgmentCounts = el(
-    'dl',
-    { class: 'judgment-grid' },
-    el('div', { class: 'judgment-item j-300-text' }, el('dt', null, t('share.j300')), el('dd', { class: 'mono' }, formatNumber(n300))),
-    el('div', { class: 'judgment-item j-100-text' }, el('dt', null, t('share.j100')), el('dd', { class: 'mono' }, formatNumber(n100))),
-    el('div', { class: 'judgment-item j-50-text' }, el('dt', null, t('share.j50')), el('dd', { class: 'mono' }, formatNumber(n50))),
-    el('div', { class: 'judgment-item j-miss-text' }, el('dt', null, t('share.jMiss')), el('dd', { class: 'mono' }, formatNumber(nmiss))),
-  );
-
-  const statsCard = el(
-    'section',
-    { class: 'card score-stats-card' },
-    statsGrid,
-    el('div', { class: 'judgment-section' }, jBar, judgmentCounts),
-  );
-
-  // 5. Render technical specs strip
   const specs = [];
   if (result.width && result.height) {
-    specs.push([t('share.detailsVideo'), `${result.width}×${result.height}${result.fps ? ` · ${result.fps} fps` : ''}`]);
+    specs.push([t('share.detailsVideo'), `${result.width} × ${result.height}${result.fps ? ` · ${t('options.fpsUnit', { fps: result.fps })}` : ''}`]);
   }
   if (typeof result.video_duration_s === 'number') {
     specs.push([t('share.detailsDuration'), formatDuration(result.video_duration_s)]);
@@ -403,31 +352,35 @@ function renderDone(host, data, livePlayer = null) {
     specs.push([t('share.detailsEncoder'), result.encoder]);
   }
   if (typeof data.elapsed_s === 'number') {
-    specs.push([t('share.detailsRenderTime'), `${data.elapsed_s.toFixed(1)}s`]);
+    specs.push([t('share.detailsRenderTime'), `${formatDecimal(data.elapsed_s, 1)} s`]);
   }
 
-  const specsCard = el(
-    'section',
-    { class: 'card specs-card' },
+  const below = el(
+    'div',
+    { class: 'share-below' },
+    judgmentBlock,
     el(
-      'dl',
-      { class: 'specs-list' },
-      ...specs.map(([k, v]) => el('div', { class: 'spec-item' }, el('dt', null, k), el('dd', { class: 'mono' }, v))),
+      'section',
+      { class: 'specs' },
+      specs.length > 0
+        ? el(
+          'dl',
+          { class: 'specs-list' },
+          ...specs.map(([k, v]) => el('div', { class: 'spec' }, el('dt', null, k), el('dd', { class: 'mono' }, v))),
+        )
+        : null,
+      el('a', { class: 'btn btn-quiet btn-sm', href: '/' }, t('share.renderYourOwn')),
     ),
-    el('a', { class: 'btn btn-ghost btn-sm', href: '/' }, t('share.renderYourOwn')),
   );
 
   if (playerStage.parentNode !== host) host.appendChild(playerStage);
-  host.appendChild(actionBar);
-  host.appendChild(headerCard);
-  host.appendChild(statsCard);
-  if (specs.length > 0) {
-    host.appendChild(specsCard);
-  }
+  host.appendChild(side);
+  host.appendChild(below);
 }
 
 async function init() {
   applyStaticStrings();
+  setupLangSwitch(qs('#lang-switch'));
   const host = qs('#share-root');
   const renderId = extractRenderId();
 
@@ -441,8 +394,8 @@ async function init() {
   host.appendChild(
     el(
       'section',
-      { class: 'card state-card' },
-      el('div', { class: 'spinner', 'aria-hidden': 'true' }),
+      { class: 'state-card' },
+      loadingRing(),
       el('p', { class: 'state-body' }, t('share.loading')),
     ),
   );

@@ -1,26 +1,20 @@
 /**
  * Skin gallery component for the home page:
- * - Lazy-loaded 16:9 skin preview thumbnails with tasteful fallback placeholder
+ * - Lazy-loaded 16:9 skin previews (frames our renderer draws), a plain placeholder without one
  * - Built-in first, then catalog by popularity, then uploads
  * - Live search + tag filters
  * - "Upload .osk" card (click or drag & drop -> POST /api/skins -> auto-select)
- * - Selected state persisted via caller's `onSelect` (localStorage)
+ * - Selected state persisted via caller's `onSelect(id, skin)` (localStorage)
+ * - `getSkin(id)` lets the page show the selected skin's preview elsewhere
  */
 
 import { MAX_SKIN_BYTES, uploadSkin } from '/static/api.js';
 import { formatApiError, t } from '/static/i18n.js';
 import { clearChildren, el, formatBytes } from '/static/format.js';
+import { icon } from '/static/icons.js';
 
 const PREFERRED_TAG_ORDER = ['popular', 'clean', 'anime', 'dark', 'dt', 'minimal'];
 const COLLAPSED_SKIN_COUNT = 7; // 7 skins + 1 Upload card = 8 cards (2 rows of 4 on desktop)
-
-function hashHue(str) {
-  let h = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    h = (h * 31 + str.charCodeAt(i)) % 360;
-  }
-  return h;
-}
 
 function sourceRank(skin) {
   if (skin.source === 'builtin' || skin.id === 'default') return 0;
@@ -49,62 +43,8 @@ function tagLabel(tag) {
   return tag.charAt(0).toUpperCase() + tag.slice(1);
 }
 
-function createPlaceholder(skin) {
-  const hue = hashHue(skin.id || skin.name || 'skin');
-  const box = el(
-    'div',
-    {
-      class: 'skin-placeholder',
-      style: `--ph-hue: ${hue}`,
-      'aria-hidden': 'true',
-    },
-    el('span', { class: 'skin-ph-circle skin-ph-c1' }, '1'),
-    el('span', { class: 'skin-ph-circle skin-ph-c2' }, '2'),
-    el('span', { class: 'skin-ph-cursor' }),
-    el('span', { class: 'skin-ph-label' }, t('skin.noPreview')),
-  );
-  return box;
-}
-
-function createUploadIcon() {
-  const svgNS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(svgNS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '22');
-  svg.setAttribute('height', '22');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.9');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-
-  const p1 = document.createElementNS(svgNS, 'path');
-  p1.setAttribute('d', 'M12 16V4m0 0-4 4m4-4 4 4');
-  const p2 = document.createElementNS(svgNS, 'path');
-  p2.setAttribute('d', 'M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1');
-  svg.appendChild(p1);
-  svg.appendChild(p2);
-  return svg;
-}
-
-function createCheckIcon() {
-  const svgNS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(svgNS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', '12');
-  svg.setAttribute('height', '12');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2.4');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-
-  const path = document.createElementNS(svgNS, 'path');
-  path.setAttribute('d', 'M3.2 8.4 6.5 11.6 12.8 4.8');
-  svg.appendChild(path);
-  return svg;
+function createPlaceholder() {
+  return el('div', { class: 'skin-placeholder' }, el('span', null, t('skin.noPreview')));
 }
 
 export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback }) {
@@ -184,7 +124,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
         'button',
         {
           type: 'button',
-          class: active ? 'tag-chip is-active' : 'tag-chip',
+          class: active ? 'tag is-active' : 'tag',
           'aria-pressed': active ? 'true' : 'false',
           dataset: { tag: pill.id },
           onClick: () => {
@@ -262,7 +202,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
         local.activeTag = 'all';
         if (searchInput) searchInput.value = '';
         if (clearSearchBtn) clearSearchBtn.hidden = true;
-        onSelect?.(normalized.id);
+        onSelect?.(normalized.id, normalized);
         renderTags();
         updateSelectedBadge();
         onFeedback?.(t('skin.uploaded', { name: normalized.name }), false);
@@ -291,7 +231,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
     const thumbChildren = [];
 
     if (skin.preview_url) {
-      const placeholder = createPlaceholder(skin);
+      const placeholder = createPlaceholder();
       placeholder.hidden = true;
       const img = el('img', {
         class: 'skin-thumb-img',
@@ -306,24 +246,22 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
       });
       thumbChildren.push(img, placeholder);
     } else {
-      thumbChildren.push(createPlaceholder(skin));
-    }
-
-    if (skin.source === 'builtin') {
-      thumbChildren.push(el('span', { class: 'skin-source-badge is-builtin' }, t('skin.sourceBuiltin')));
-    } else if (skin.source === 'upload') {
-      thumbChildren.push(el('span', { class: 'skin-source-badge is-upload' }, t('skin.sourceUpload')));
+      thumbChildren.push(createPlaceholder());
     }
 
     thumbChildren.push(
       el(
         'span',
         { class: 'skin-selected-check', 'aria-hidden': 'true', hidden: !isSelected },
-        createCheckIcon(),
+        icon('check', 14),
       ),
     );
 
     const authorText = skin.author ? skin.author : '';
+    let sourceText = '';
+    if (skin.source === 'builtin') sourceText = t('skin.sourceBuiltin');
+    else if (skin.source === 'upload') sourceText = t('skin.sourceUpload');
+    const metaText = [authorText, sourceText].filter(Boolean).join(' · ');
 
     return el(
       'button',
@@ -333,7 +271,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
         'aria-pressed': isSelected ? 'true' : 'false',
         dataset: { skinId: skin.id },
         onClick: () => {
-          onSelect?.(skin.id);
+          onSelect?.(skin.id, skin);
           updateSelectedBadge();
           syncSelectionInPlace();
         },
@@ -343,7 +281,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
         'div',
         { class: 'skin-card-body' },
         el('span', { class: 'skin-card-name', title: skin.name }, skin.name),
-        el('span', { class: 'skin-card-author', title: authorText }, authorText || '\u00a0'),
+        el('span', { class: 'skin-card-author', title: metaText }, metaText || '\u00a0'),
       ),
     );
   }
@@ -363,7 +301,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
       el(
         'div',
         { class: 'skin-upload-inner' },
-        el('span', { class: 'skin-upload-icon' }, createUploadIcon()),
+        icon('upload'),
         el('span', { class: 'skin-upload-title' }, local.uploading ? t('skin.uploading') : t('skin.uploadCardTitle')),
         el('span', { class: 'skin-upload-sub' }, t('skin.uploadCardSub')),
       ),
@@ -433,7 +371,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
           'button',
           {
             type: 'button',
-            class: 'btn btn-ghost btn-xs',
+            class: 'text-btn',
             onClick: () => {
               local.query = '';
               local.activeTag = 'all';
@@ -458,7 +396,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
           {
             type: 'button',
             id: 'skin-expand-btn',
-            class: 'btn btn-ghost btn-sm',
+            class: 'btn btn-quiet btn-sm',
             onClick: () => {
               local.expanded = !local.expanded;
               renderGrid();
@@ -507,6 +445,9 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
   renderGrid();
 
   return {
+    getSkin(id) {
+      return local.skins.find((s) => s.id === id) || null;
+    },
     setSkins(list) {
       local.loading = false;
       const fallback = [{
@@ -522,7 +463,7 @@ export function createSkinGallery(root, { getSelectedId, onSelect, onFeedback })
 
       const currentId = getSelectedId();
       if (!local.skins.some((s) => s.id === currentId)) {
-        onSelect?.(local.skins[0].id);
+        onSelect?.(local.skins[0].id, local.skins[0]);
       }
       renderTags();
       updateSelectedBadge();

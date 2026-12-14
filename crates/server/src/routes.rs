@@ -24,13 +24,13 @@ use tower_http::{
 };
 
 use crate::{
-    App,
+    App, bundle,
     download::MirrorMap,
     files::{
         BEATMAP_LIMIT, MULTIPART_OVERHEAD, REPLAY_LIMIT, SKIN_LIMIT, inspect_beatmap, inspect_skin,
         multipart_error, parse_options, parse_replay, persist, read_text, save_field,
     },
-    model::{ApiError, ApiResult, RenderStatus, Skin, Status, valid_id},
+    model::{ApiError, ApiResult, PlayerInputs, RenderStatus, Skin, Status, valid_id},
     osu,
     store::{JobInput, StatusUpdate, create_id_dir},
     stream,
@@ -48,6 +48,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/renders/{id}", get(status))
         .route("/renders/{id}/events", get(events))
+        .route("/skins/{file}", get(skin_archive))
         .route(
             "/skins",
             get(skins).merge(post(add_skin).layer(DefaultBodyLimit::max(
@@ -74,7 +75,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/media/{id}/stream/{file}", get(stream_file))
         .nest_service(
             "/static",
-            ServeDir::new(&app.web).append_index_html_on_directories(false),
+            // `.br` / `.gz` siblings (e.g. of the instant player's wasm under
+            // `player/`) are sent to clients that accept them.
+            ServeDir::new(&app.web)
+                .append_index_html_on_directories(false)
+                .precompressed_br()
+                .precompressed_gzip(),
         )
         .layer(middleware::from_fn(|req, next| {
             cache(req, next, "public, max-age=300")
@@ -145,6 +151,18 @@ async fn start_render(
         .skin(skin_id.as_deref().unwrap_or("default"))
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::bad("Unknown skin_id."))?;
+    // The instant player wants the skin before the render starts: fetch a
+    // catalog skin now rather than when the render leaves the queue.
+    if let Some(entry) = app.catalog.entry(&skin.id)
+        && app.catalog.needs_download(&skin.id)
+    {
+        let (app, entry) = (app.clone(), entry.clone());
+        tokio::spawn(async move {
+            if let Err(error) = app.catalog.ensure(&entry).await {
+                tracing::warn!(id = entry.id(), %error, "catalog skin download failed");
+            }
+        });
+    }
     let (replay, score_beatmap) = match (replay, replay_url.filter(|url| !url.trim().is_empty())) {
         (Some(path), None) => (path, None),
         (None, Some(url)) => app.downloads.replay(&url, &app.paths.incoming).await?,
@@ -193,6 +211,10 @@ async fn start_render(
     } else {
         None
     };
+    let player_set = mirror
+        .as_ref()
+        .map(|map| map.beatmapset_id)
+        .or(metadata.as_ref().map(|map| map.beatmapset_id));
     let input = JobInput {
         options,
         mods: replay.mods.0,
@@ -204,12 +226,21 @@ async fn start_render(
         let result = (|| {
             persist(replay_file, &dir.join("replay.osr"))?;
             if let Some(beatmap_file) = beatmap_file {
-                persist(beatmap_file, &dir.join("beatmap.osz"))?;
+                let archive = dir.join("beatmap.osz");
+                persist(beatmap_file, &archive)?;
+                // The upload is deleted after the render: bundle it now.
+                let bundle_path = dir.join(bundle::RENDER_BUNDLE);
+                if let Err(error) = bundle::build(&archive, &replay.beatmap_md5, &bundle_path) {
+                    tracing::warn!(%id, %error, "could not bundle the uploaded beatmap");
+                }
             }
-            app.store.enqueue(
-                RenderStatus::new(id.clone(), &replay, skin, metadata),
-                input,
-            )?;
+            let mut render = RenderStatus::new(id.clone(), &replay, skin, metadata);
+            render.player = Some(PlayerInputs::new(
+                &render,
+                input.options.clone(),
+                player_set,
+            ));
+            app.store.enqueue(render, input)?;
             Ok::<_, anyhow::Error>(id)
         })();
         if result.is_err() {
@@ -484,13 +515,21 @@ async fn media(
 ) -> ApiResult<Response> {
     let (id, extension) = file.rsplit_once('.').ok_or_else(ApiError::missing)?;
     let render = subscribe(&app, id)?.borrow().clone();
-    let (name, content_type) = match extension {
-        "osr" => ("replay.osr", "application/octet-stream"),
-        "mp4" if render.status == Status::Done => ("video.mp4", "video/mp4"),
-        "jpg" if render.status == Status::Done => ("thumb.jpg", "image/jpeg"),
+    let dir = app.paths.renders.join(id);
+    let mut cache = "public, max-age=86400";
+    let (file, content_type) = match extension {
+        "osr" => (dir.join("replay.osr"), "application/octet-stream"),
+        "mp4" if render.status == Status::Done => (dir.join("video.mp4"), "video/mp4"),
+        "jpg" if render.status == Status::Done => (dir.join("thumb.jpg"), "image/jpeg"),
+        "osz" => {
+            cache = "public, max-age=86400, immutable";
+            (
+                beatmap_bundle(&app, &render).await?,
+                "application/x-osu-beatmap-archive",
+            )
+        }
         _ => return Err(ApiError::missing()),
     };
-    let file = app.paths.renders.join(id).join(name);
     let mut response = ServeFile::new(file)
         .try_call(req)
         .await
@@ -506,13 +545,94 @@ async fn media(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
         if extension == "osr" {
             headers.insert(header::CONTENT_DISPOSITION, replay_disposition(&render));
         }
+    }
+    Ok(response)
+}
+
+/// The render's stripped beatmap bundle (see `bundle.rs`), built on first use.
+async fn beatmap_bundle(app: &Arc<App>, render: &RenderStatus) -> ApiResult<std::path::PathBuf> {
+    let (bundle_app, id, md5) = (
+        app.clone(),
+        render.id.clone(),
+        render.replay.beatmap_md5.clone(),
+    );
+    let path = tokio::task::spawn_blocking(move || bundle::for_render(&bundle_app, &id, &md5))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    path.ok_or_else(|| {
+        if render.status.terminal() {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "beatmap_not_found",
+                "No beatmap is available for this render.",
+            )
+        } else {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "beatmap_not_ready",
+                "The beatmap is not downloaded yet. Retry once the render's status is rendering.",
+            )
+        }
+    })
+}
+
+/// A skin archive for the instant player: `GET /api/skins/{id}.osk`.
+async fn skin_archive(
+    State(app): AppState,
+    RoutePath(file): RoutePath<String>,
+    req: Request,
+) -> ApiResult<Response> {
+    let id = file
+        .strip_suffix(".osk")
+        .ok_or_else(ApiError::skin_missing)?;
+    if id == "default" {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "builtin_skin",
+            "The default skin has no archive: it is built into the player.",
+        ));
+    }
+    if app.catalog.needs_download(id) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "skin_not_ready",
+            "The skin is not downloaded yet. Retry in a moment.",
+        ));
+    }
+    // Catalog IDs and stored upload IDs are safe folder names.
+    if app.catalog.entry(id).is_none() && app.store.skin(id).map_err(ApiError::internal)?.is_none()
+    {
+        return Err(ApiError::skin_missing());
+    }
+    let mut response = ServeFile::new(app.paths.skins.join(id).join("skin.osk"))
+        .try_call(req)
+        .await
+        .map_err(ApiError::internal)?
+        .into_response();
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(ApiError::skin_missing());
+    }
+    if response.status().is_success() {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-osu-skin-archive"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        // An ID always names the same archive (uploads are content-addressed,
+        // catalog entries pinned by SHA-256).
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400, immutable"),
+        );
     }
     Ok(response)
 }

@@ -1,3 +1,4 @@
+mod bundle;
 mod catalog;
 mod download;
 mod files;

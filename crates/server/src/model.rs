@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use osu_pipeline::{BeatmapInfo, Grade, Stage, Stats, osr::Replay};
+use osu_pipeline::{BeatmapInfo, Grade, RenderOptions, Stage, Stats, osr::Replay};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -50,6 +50,10 @@ impl ApiError {
 
     pub fn missing() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "Render not found.")
+    }
+
+    pub fn skin_missing() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "Skin not found.")
     }
 
     pub fn beatmap_missing() -> Self {
@@ -132,6 +136,45 @@ pub struct RenderStatus {
     pub beatmap_url: Option<String>,
     pub share_url: String,
     pub skin: SkinRef,
+    /// What the instant in-browser player needs to replay the render as the
+    /// MP4 shows it. Absent on renders created before it existed.
+    #[serde(default)]
+    pub player: Option<PlayerInputs>,
+}
+
+/// Inputs of a render for the instant in-browser player (see `README.md`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PlayerInputs {
+    /// The `.osr`.
+    pub replay_url: String,
+    /// Stripped beatmap bundle (`.osz` holding the difficulty, its audio,
+    /// background and custom samples); 404 until the beatmap is downloaded.
+    pub beatmap_bundle_url: String,
+    /// MD5 of the played `.osu` (the bundle's difficulty).
+    pub beatmap_md5: String,
+    /// Known before download for mirror maps; `None` for unsubmitted uploads.
+    pub beatmapset_id: Option<i32>,
+    pub skin_id: String,
+    /// The skin archive (`.osk`); `None` for the built-in skin, which the
+    /// player has compiled in.
+    pub skin_url: Option<String>,
+    /// The render options exactly as the renderer received them.
+    pub options: RenderOptions,
+}
+
+impl PlayerInputs {
+    pub fn new(render: &RenderStatus, options: RenderOptions, beatmapset_id: Option<i32>) -> Self {
+        let skin_id = render.skin.id.clone();
+        Self {
+            replay_url: render.replay_url.clone(),
+            beatmap_bundle_url: format!("/media/{}.osz", render.id),
+            beatmap_md5: render.replay.beatmap_md5.clone(),
+            beatmapset_id: beatmapset_id.filter(|&id| id > 0),
+            skin_url: (skin_id != "default").then(|| format!("/api/skins/{skin_id}.osk")),
+            skin_id,
+            options,
+        }
+    }
 }
 
 impl RenderStatus {
@@ -159,6 +202,7 @@ impl RenderStatus {
             share_url: format!("/v/{id}"),
             id,
             skin,
+            player: None,
         }
     }
 

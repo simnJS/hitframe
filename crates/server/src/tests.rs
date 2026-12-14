@@ -206,6 +206,39 @@ async fn upload_to_share_and_range() {
     let initial = json(get(&router, status_path).await).await;
     assert_eq!(initial["status"], "queued");
     assert_eq!(initial["queue_position"], 0);
+
+    // The instant player's inputs exist before the render starts.
+    let player = &initial["player"];
+    assert_eq!(player["beatmap_bundle_url"], format!("/media/{id}.osz"));
+    assert_eq!(player["replay_url"], format!("/media/{id}.osr"));
+    assert_eq!(player["beatmap_md5"], initial["replay"]["beatmap_md5"]);
+    assert_eq!(player["beatmapset_id"], 757410);
+    assert_eq!(player["skin_id"], "default");
+    assert_eq!(player["skin_url"], Value::Null);
+    assert_eq!(player["options"]["render"]["width"], 320);
+    assert_eq!(player["options"]["render"]["fps"], 30);
+    let bundle = get(&router, &format!("/media/{id}.osz")).await;
+    assert_eq!(bundle.status(), StatusCode::OK);
+    assert_eq!(
+        bundle.headers()[header::CACHE_CONTROL],
+        "public, max-age=86400, immutable"
+    );
+    let bundle = to_bytes(bundle.into_body(), 64 << 20).await.unwrap();
+    let mut entries: Vec<_> = zip::ZipArchive::new(Cursor::new(&bundle))
+        .unwrap()
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        [
+            "5lpeg6z6kmtz.png",
+            "XXXTENTACION - SAD! (Chromoxx) [Depression].osu",
+            "audio.mp3"
+        ]
+    );
+    assert!(bundle.len() < archive.len());
     let stream = get(&router, &format!("{status_path}/events")).await;
     assert_eq!(stream.headers()[header::CONTENT_TYPE], "text/event-stream");
 
@@ -253,6 +286,16 @@ async fn upload_to_share_and_range() {
     let thumb = get(&router, done["thumbnail_url"].as_str().unwrap()).await;
     assert_eq!(thumb.headers()[header::CONTENT_TYPE], "image/jpeg");
     assert_eq!(&bytes(thumb).await[..2], &[0xFF, 0xD8]);
+
+    // The uploaded .osz is gone after the render; its bundle stays.
+    assert!(!app.paths.renders.join(id).join("beatmap.osz").exists());
+    let after = get(
+        &router,
+        done["player"]["beatmap_bundle_url"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(to_bytes(after.into_body(), 64 << 20).await.unwrap(), bundle);
 
     let replay = get(&router, done["replay_url"].as_str().unwrap()).await;
     let filename = replay.headers()[header::CONTENT_DISPOSITION]
@@ -844,4 +887,274 @@ async fn mock_standard_score(headers: axum::http::HeaderMap) -> axum::Json<Value
 async fn mock_replay_download(headers: axum::http::HeaderMap) -> &'static [u8] {
     assert_eq!(headers[header::AUTHORIZATION], "Bearer new-access");
     REPLAY
+}
+
+fn osz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A mirror map: the bundle is 404 until the renderer caches the set, then
+/// built once from it, stripped, and served with Range and cache headers.
+#[tokio::test]
+async fn beatmap_bundle_from_the_mirror_cache() {
+    let dir = TempDir::new().unwrap();
+    let (app, router) = app(&dir);
+    let osu = "osu file format v14\n\n[General]\nAudioFilename: audio.mp3\n\n\
+        [Events]\n0,0,\"bg.jpg\",0,0\nVideo,0,\"video.mp4\"\n\n\
+        [TimingPoints]\n0,500,4,2,1,60,1,0\n\n[HitObjects]\n256,192,500,1,0,0:0:0:0:\n";
+    let md5 = format!("{:x}", md5::compute(osu));
+    let id = "mirror12";
+    let replay = osr::parse(REPLAY).unwrap();
+    let mut render = RenderStatus::new(id.into(), &replay, Skin::default().reference, None);
+    render.replay.beatmap_md5 = md5.clone();
+    app.store
+        .enqueue(
+            render,
+            JobInput {
+                options: RenderOptions::default(),
+                beatmapset_id: Some(4242),
+                mirror_stars: None,
+                mods: 0,
+            },
+        )
+        .unwrap();
+    let path = format!("/media/{id}.osz");
+
+    let missing = get(&router, &path).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json(missing).await["error"], "beatmap_not_ready");
+    // The set is known but its archive is not on disk (yet).
+    app.store.remember_set(&md5, 4242, None).unwrap();
+    assert_eq!(get(&router, &path).await.status(), StatusCode::NOT_FOUND);
+
+    let archive = osz(&[
+        ("Map [Hard].osu", osu.as_bytes()),
+        ("Map [Easy].osu", b"osu file format v14\n"),
+        ("audio.mp3", b"music"),
+        ("bg.jpg", b"jpeg"),
+        ("video.mp4", &[0; 4096]),
+        ("Map.osb", b"[Events]\n"),
+        ("normal-hitclap.wav", b"custom sample"),
+        ("soft-hitclap2.wav", b"unused sample"),
+    ]);
+    std::fs::write(app.paths.beatmaps.join("4242.osz"), &archive).unwrap();
+
+    let response = get(&router, &path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        "application/x-osu-beatmap-archive"
+    );
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "public, max-age=86400, immutable"
+    );
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    let bundle = bytes(response).await;
+    assert!(bundle.len() < archive.len());
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bundle)).unwrap();
+    let mut names: Vec<_> = zip
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Map [Hard].osu",
+            "audio.mp3",
+            "bg.jpg",
+            "normal-hitclap.wav"
+        ]
+    );
+    assert!(zip.by_name("video.mp4").is_err());
+    assert!(
+        app.paths
+            .beatmaps
+            .join(format!("bundles/{md5}.osz"))
+            .is_file()
+    );
+
+    let request = Request::get(&path)
+        .header(header::RANGE, "bytes=0-3")
+        .body(Body::empty())
+        .unwrap();
+    let partial = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        partial.headers()[header::CONTENT_RANGE],
+        format!("bytes 0-3/{}", bundle.len())
+    );
+    assert_eq!(
+        partial.headers()[header::CACHE_CONTROL],
+        "public, max-age=86400, immutable"
+    );
+    assert_eq!(&bytes(partial).await[..], b"PK\x03\x04");
+
+    // Served from the cached bundle even once the source archive is gone.
+    std::fs::remove_file(app.paths.beatmaps.join("4242.osz")).unwrap();
+    assert_eq!(bytes(get(&router, &path).await).await, bundle);
+    assert_eq!(
+        get(&router, "/media/abcd1234.osz").await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A render through the API with a known (cached-set) mirror map: its JSON
+/// carries the player inputs, and its bundle is 404 until the map is cached.
+#[tokio::test]
+async fn render_json_has_player_inputs() {
+    let dir = TempDir::new().unwrap();
+    let (app, router) = app(&dir);
+    let replay = osr::parse(REPLAY).unwrap();
+    app.store
+        .remember_set(&replay.beatmap_md5, 757410, Some(5.0))
+        .unwrap();
+    let skin = osz(&[("skin.ini", b"[General]\nName: Player skin\n")]);
+    let skin = json(post(&router, "/api/skins", &[("skin", Some("p.osk"), &skin)]).await).await;
+    let skin_id = skin["id"].as_str().unwrap();
+    let response = post(
+        &router,
+        "/api/renders",
+        &[
+            ("replay", Some("test.osr"), REPLAY),
+            ("skin_id", None, skin_id.as_bytes()),
+            (
+                "options",
+                None,
+                br#"{"render":{"width":640,"height":360,"fps":60},"music_volume":0.25}"#,
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = json(response).await["id"].as_str().unwrap().to_owned();
+    let render = json(get(&router, &format!("/api/renders/{id}")).await).await;
+    // Existing fields are unchanged.
+    assert_eq!(render["replay_url"], format!("/media/{id}.osr"));
+    assert_eq!(render["skin"]["id"], skin_id);
+    let player = &render["player"];
+    assert_eq!(player["replay_url"], format!("/media/{id}.osr"));
+    assert_eq!(player["beatmap_bundle_url"], format!("/media/{id}.osz"));
+    assert_eq!(player["beatmap_md5"], replay.beatmap_md5);
+    assert_eq!(player["beatmapset_id"], 757410);
+    assert_eq!(player["skin_id"], skin_id);
+    assert_eq!(player["skin_url"], format!("/api/skins/{skin_id}.osk"));
+    assert_eq!(player["options"]["render"]["width"], 640);
+    assert_eq!(player["options"]["music_volume"], 0.25);
+    // Every RenderOptions field, defaults included, as the renderer got them.
+    let defaults = serde_json::to_value(RenderOptions::default()).unwrap();
+    for key in defaults.as_object().unwrap().keys() {
+        assert!(player["options"].get(key).is_some(), "options.{key}");
+    }
+    let bundle = get(&router, player["beatmap_bundle_url"].as_str().unwrap()).await;
+    assert_eq!(bundle.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json(bundle).await["error"], "beatmap_not_ready");
+    assert!(app.store.is_active(&id));
+}
+
+#[tokio::test]
+async fn skin_archives_are_served() {
+    let dir = TempDir::new().unwrap();
+    let app = app_with_catalog(
+        &dir,
+        json!([catalog_entry(
+            "catalog-skin",
+            "https://example.test/skin.osk",
+            1,
+            b"x"
+        )]),
+    );
+    let router = routes::router(app.clone());
+    let archive = osz(&[("skin.ini", b"[General]\nName: Served skin\n")]);
+    let skin = json(post(&router, "/api/skins", &[("skin", Some("s.osk"), &archive)]).await).await;
+    let path = format!("/api/skins/{}.osk", skin["id"].as_str().unwrap());
+
+    let response = get(&router, &path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        "application/x-osu-skin-archive"
+    );
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "public, max-age=86400, immutable"
+    );
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(bytes(response).await, archive);
+
+    let request = Request::get(&path)
+        .header(header::RANGE, "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let partial = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&bytes(partial).await[..], b"PK");
+
+    for (path, error) in [
+        ("/api/skins/default.osk", "builtin_skin"),
+        ("/api/skins/catalog-skin.osk", "skin_not_ready"),
+        ("/api/skins/abcd1234.osk", "not_found"),
+        ("/api/skins/..%2Fsecret.osk", "not_found"),
+        ("/api/skins/catalog-skin", "not_found"),
+    ] {
+        let response = get(&router, path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(json(response).await["error"], error, "{path}");
+    }
+    // A downloaded catalog skin is served too.
+    let catalog = app.paths.skins.join("catalog-skin/skin.osk");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(&catalog, b"x").unwrap();
+    // (`ensure` checks the cached file's SHA-256: no download.)
+    let entry = app.catalog.entry("catalog-skin").unwrap();
+    app.catalog.ensure(entry).await.unwrap();
+    let response = get(&router, "/api/skins/catalog-skin.osk").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(&bytes(response).await[..], b"x");
+}
+
+/// The instant player's build lives under `$OSU_REPLAY_WEB_DIR/player/`,
+/// served at `/static/player/`: wasm with its MIME type, precompressed
+/// siblings when the client accepts them.
+#[tokio::test]
+async fn player_files_are_served_statically() {
+    let dir = TempDir::new().unwrap();
+    let (app, router) = app(&dir);
+    let player = app.web.join("player");
+    std::fs::create_dir(&player).unwrap();
+    std::fs::write(player.join("osu_player_bg.wasm"), b"\0asm wasm").unwrap();
+    std::fs::write(player.join("osu_player_bg.wasm.br"), b"brotli").unwrap();
+    std::fs::write(player.join("osu_player.js"), b"export default 1;").unwrap();
+
+    let wasm = get(&router, "/static/player/osu_player_bg.wasm").await;
+    assert_eq!(wasm.status(), StatusCode::OK);
+    assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(bytes(wasm).await, &b"\0asm wasm"[..]);
+    let request = Request::get("/static/player/osu_player_bg.wasm")
+        .header(header::ACCEPT_ENCODING, "br, gzip")
+        .body(Body::empty())
+        .unwrap();
+    let compressed = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(
+        compressed.headers()[header::CONTENT_TYPE],
+        "application/wasm"
+    );
+    assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(bytes(compressed).await, &b"brotli"[..]);
+    let js = get(&router, "/static/player/osu_player.js").await;
+    assert!(
+        js.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
 }

@@ -1,8 +1,8 @@
 //! wgpu side: device, offscreen MSAA target, pipelines, per-frame encoding,
 //! the RGBA / YUV packing pass and the pipelined readback ring.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use image::RgbaImage;
@@ -1005,39 +1005,62 @@ impl Gpu {
     }
 }
 
-/// Open the best adapter that works: hardware before software, native APIs
-/// before GL; `WGPU_ADAPTER_NAME` (substring) and `WGPU_BACKEND` narrow the
-/// choice.
+/// The process's wgpu instance and its adapters, best first: hardware before
+/// software, native APIs before GL; `WGPU_ADAPTER_NAME` (substring) and
+/// `WGPU_BACKEND` narrow the choice.
+///
+/// Created once and shared by every renderer: renderers are set up and used
+/// from several threads at once (one per video chunk, several renders in the
+/// server, the tests in parallel). One instance also saves its setup on every
+/// renderer.
+///
+/// Validation (the Khronos Vulkan validation layer, wgpu's debug labels) is off
+/// in every build, debug included, unless `WGPU_VALIDATION=1` / `WGPU_DEBUG=1`
+/// ask for it: with devices created and used from several threads at once the
+/// layer crashed the process (SIGSEGV in libvulkan, in
+/// vkSetDebugUtilsObjectNameEXT), in chunked renders and in the renderer's own
+/// parallel tests alike. `wgpu::InstanceFlags::from_build_config()` would turn
+/// it on in every debug build where the layer is installed.
+fn adapters() -> &'static [wgpu::Adapter] {
+    static ADAPTERS: OnceLock<(wgpu::Instance, Vec<wgpu::Adapter>)> = OnceLock::new();
+    let (_instance, adapters) = ADAPTERS.get_or_init(|| {
+        let backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
+            let name = name.to_lowercase();
+            adapters.retain(|a| a.get_info().name.to_lowercase().contains(&name));
+        }
+        let rank = |a: &wgpu::Adapter| {
+            let i = a.get_info();
+            let kind = match i.device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::Cpu => 4,
+            };
+            let api = if i.backend == wgpu::Backend::Gl { 1 } else { 0 };
+            (kind, api)
+        };
+        adapters.sort_by_key(rank);
+        (instance, adapters)
+    });
+    adapters
+}
+
+/// Open a device on the best adapter that works (see [`adapters`]).
 fn open_device(
     width: u32,
     height: u32,
 ) -> anyhow::Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let backends =
-        wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
-        let name = name.to_lowercase();
-        adapters.retain(|a| a.get_info().name.to_lowercase().contains(&name));
-    }
-    let rank = |a: &wgpu::Adapter| {
-        let i = a.get_info();
-        let kind = match i.device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Other => 3,
-            wgpu::DeviceType::Cpu => 4,
-        };
-        let api = if i.backend == wgpu::Backend::Gl { 1 } else { 0 };
-        (kind, api)
-    };
-    adapters.sort_by_key(rank);
     let mut tried = Vec::new();
-    for adapter in adapters {
+    for adapter in adapters() {
         let info = adapter.get_info();
         let limits = adapter.limits();
         if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
@@ -1054,7 +1077,7 @@ fn open_device(
             memory_hints: wgpu::MemoryHints::Performance,
             ..Default::default()
         })) {
-            Ok((device, queue)) => return Ok((adapter, device, queue)),
+            Ok((device, queue)) => return Ok((adapter.clone(), device, queue)),
             Err(e) => tried.push(format!("{} ({:?}): {e}", info.name, info.backend)),
         }
     }

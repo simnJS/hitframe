@@ -33,7 +33,11 @@ fn config(dir: &TempDir) -> Config {
         concurrency: 1,
         public_url: Some("https://replays.example".parse().unwrap()),
         osu: None,
-        fake_render: true,
+        fake_render: Some(queue::FakeRender {
+            duration_s: 4.0,
+            speed: 2.0,
+        }),
+        stream_keep: Duration::from_secs(3600),
     }
 }
 
@@ -272,6 +276,152 @@ async fn upload_to_share_and_range() {
     assert_eq!(
         json(get(&router, "/api/stats").await).await["renders_total"],
         1
+    );
+    dispatcher.abort();
+}
+
+/// Progressive playback in fake render mode: the live HLS stream is announced
+/// and served while the render runs, then the MP4 takes over.
+#[tokio::test]
+async fn live_stream_while_rendering() {
+    let dir = TempDir::new().unwrap();
+    let (app, router) = app(&dir);
+    let id = "live1234";
+    let render_dir = app.paths.renders.join(id);
+    std::fs::create_dir(&render_dir).unwrap();
+    std::fs::write(render_dir.join("replay.osr"), REPLAY).unwrap();
+    let mut options = RenderOptions::default();
+    options.render.width = 320;
+    options.render.height = 180;
+    options.render.fps = 30;
+    let replay = osr::parse(REPLAY).unwrap();
+    app.store
+        .enqueue(
+            RenderStatus::new(id.into(), &replay, Skin::default().reference, None),
+            JobInput {
+                options,
+                beatmapset_id: None,
+                mirror_stars: None,
+                mods: 0,
+            },
+        )
+        .unwrap();
+    let status_path = format!("/api/renders/{id}");
+    let playlist_path = format!("/media/{id}/stream/stream.m3u8");
+    let initial = json(get(&router, &status_path).await).await;
+    assert_eq!(initial["stream_url"], Value::Null);
+    assert_eq!(
+        get(&router, &playlist_path).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // Read live like a browser would: a watch channel only keeps the latest status.
+    let events = tokio::spawn(bytes(get(&router, &format!("{status_path}/events")).await));
+
+    let dispatcher = tokio::spawn(queue::dispatch(app.clone(), 1));
+    let live = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let current = json(get(&router, &status_path).await).await;
+            if !current["stream_url"].is_null() || current["status"] == "done" {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live["status"], "rendering", "{live}");
+    assert_eq!(live["stream_url"], playlist_path.as_str());
+    assert_eq!(live["video_duration_s"], 4.0);
+
+    // Mid-render: the playlist is a growing EVENT playlist, never cached.
+    let playlist = get(&router, &playlist_path).await;
+    assert_eq!(playlist.status(), StatusCode::OK);
+    assert_eq!(
+        playlist.headers()[header::CONTENT_TYPE],
+        "application/vnd.apple.mpegurl"
+    );
+    assert_eq!(playlist.headers()[header::CACHE_CONTROL], "no-cache");
+    assert!(!playlist.headers().contains_key(header::LAST_MODIFIED));
+    let text = String::from_utf8(bytes(playlist).await.to_vec()).unwrap();
+    assert!(text.starts_with("#EXTM3U"), "{text}");
+    assert!(text.contains("#EXT-X-PLAYLIST-TYPE:EVENT"), "{text}");
+    assert!(!text.contains("#EXT-X-ENDLIST"), "{text}");
+    assert_eq!(
+        json(get(&router, &status_path).await).await["status"],
+        "rendering"
+    );
+    let segment = text
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap();
+    let response = get(&router, &format!("/media/{id}/stream/{segment}")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "video/iso.segment"
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+    assert!(!bytes(response).await.is_empty());
+    let init = get(&router, &format!("/media/{id}/stream/init.mp4")).await;
+    assert_eq!(init.status(), StatusCode::OK);
+    assert_eq!(init.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(&bytes(init).await[4..8], b"ftyp");
+    for bad in [
+        format!("/media/{id}/stream/stream.m3u8.tmp"),
+        format!("/media/{id}/stream/..%2Freplay.osr"),
+        format!("/media/{id}/stream/.hidden.m4s"),
+        "/media/abcd1234/stream/stream.m3u8".into(),
+    ] {
+        assert_eq!(
+            get(&router, &bad).await.status(),
+            StatusCode::NOT_FOUND,
+            "{bad}"
+        );
+    }
+
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let current = json(get(&router, &status_path).await).await;
+            if current["status"] == "done" || current["status"] == "failed" {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["stream_url"], Value::Null);
+    assert_eq!(done["video_duration_s"], 4.0);
+    assert_eq!(done["result"]["video_duration_s"], 4.0);
+    let events = tokio::time::timeout(Duration::from_secs(2), events)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = std::str::from_utf8(&events).unwrap();
+    assert!(events.contains(&format!("\"stream_url\":\"{playlist_path}\"")));
+
+    // Still served after done for viewers on it, now complete.
+    let text = String::from_utf8(bytes(get(&router, &playlist_path).await).await.to_vec()).unwrap();
+    assert!(text.trim_end().ends_with("#EXT-X-ENDLIST"), "{text}");
+    let segments = text.lines().filter(|l| !l.starts_with('#')).count();
+    assert!(segments >= 4, "{text}");
+    let video = get(&router, done["video_url"].as_str().unwrap()).await;
+    assert_eq!(video.status(), StatusCode::OK);
+    assert_eq!(&bytes(video).await[4..8], b"ftyp");
+
+    // Kept while young, removed once expired.
+    crate::stream::sweep(&app, Duration::from_secs(3600)).unwrap();
+    assert_eq!(get(&router, &playlist_path).await.status(), StatusCode::OK);
+    crate::stream::sweep(&app, Duration::ZERO).unwrap();
+    assert!(!render_dir.join("stream").exists());
+    assert!(render_dir.join("video.mp4").exists());
+    assert_eq!(
+        get(&router, &playlist_path).await.status(),
+        StatusCode::NOT_FOUND
     );
     dispatcher.abort();
 }

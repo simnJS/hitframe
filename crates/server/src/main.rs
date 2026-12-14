@@ -5,17 +5,19 @@ mod osu;
 mod queue;
 mod routes;
 mod store;
+mod stream;
 
 #[cfg(test)]
 mod tests;
 
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
 use reqwest::Url;
 
 use download::Downloads;
 use files::Paths;
+use queue::FakeRender;
 use store::Store;
 
 struct Config {
@@ -25,7 +27,10 @@ struct Config {
     concurrency: usize,
     public_url: Option<Url>,
     osu: Option<osu::Config>,
-    fake_render: bool,
+    /// `OSU_REPLAY_FAKE_RENDER=1`: a paced test pattern instead of the pipeline.
+    fake_render: Option<FakeRender>,
+    /// How long a finished render keeps its live stream (the MP4 replaces it).
+    stream_keep: Duration,
 }
 
 impl Config {
@@ -116,7 +121,26 @@ impl Config {
             concurrency,
             public_url,
             osu,
-            fake_render: env::var("OSU_REPLAY_FAKE_RENDER").as_deref() == Ok("1"),
+            fake_render: (env::var("OSU_REPLAY_FAKE_RENDER").as_deref() == Ok("1"))
+                .then(|| {
+                    let duration_s = env::var("OSU_REPLAY_FAKE_DURATION")
+                        .map_or(Ok(30.0), |value| value.parse())
+                        .context("invalid OSU_REPLAY_FAKE_DURATION")?;
+                    let speed = env::var("OSU_REPLAY_FAKE_SPEED")
+                        .map_or(Ok(4.0), |value| value.parse())
+                        .context("invalid OSU_REPLAY_FAKE_SPEED")?;
+                    ensure!(
+                        (0.5..=3600.0).contains(&duration_s) && (0.1..=1000.0).contains(&speed),
+                        "OSU_REPLAY_FAKE_DURATION must be 0.5..=3600 s and OSU_REPLAY_FAKE_SPEED 0.1..=1000"
+                    );
+                    Ok(FakeRender { duration_s, speed })
+                })
+                .transpose()?,
+            stream_keep: Duration::from_secs(
+                env::var("OSU_REPLAY_STREAM_KEEP_SECS")
+                    .map_or(Ok(3600), |value| value.parse())
+                    .context("invalid OSU_REPLAY_STREAM_KEEP_SECS")?,
+            ),
         })
     }
 }
@@ -125,7 +149,8 @@ struct App {
     paths: Paths,
     web: PathBuf,
     public_url: Option<Url>,
-    fake_render: bool,
+    fake_render: Option<FakeRender>,
+    stream_keep: Duration,
     store: Store,
     downloads: Downloads,
 }
@@ -140,6 +165,7 @@ impl App {
             web: config.web,
             public_url: config.public_url,
             fake_render: config.fake_render,
+            stream_keep: config.stream_keep,
             store: Store::open(&config.data.join("renders.sqlite3"))?,
             downloads: Downloads::new(
                 config
@@ -164,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
     let app = App::open(config)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tokio::spawn(queue::dispatch(app.clone(), concurrency));
+    tokio::spawn(stream::janitor(app.clone(), app.stream_keep));
     tracing::info!(address = %listener.local_addr()?, "listening");
     axum::serve(listener, routes::router(app)).await?;
     Ok(())

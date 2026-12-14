@@ -156,6 +156,26 @@ impl Store {
         Ok(())
     }
 
+    /// Change the live status of a queued or running render in place (and
+    /// persist it), leaving the fields `change` does not touch as they are.
+    /// Does nothing for finished renders.
+    pub fn modify(&self, id: &str, change: impl FnOnce(&mut RenderStatus)) -> anyhow::Result<()> {
+        let inner = self.lock();
+        let Some(tx) = inner.active.get(id) else {
+            return Ok(());
+        };
+        let mut render = tx.borrow().clone();
+        change(&mut render);
+        inner.save(&render)?;
+        tx.send_replace(render);
+        Ok(())
+    }
+
+    /// Whether render `id` is queued or running.
+    pub fn is_active(&self, id: &str) -> bool {
+        self.lock().active.contains_key(id)
+    }
+
     pub fn subscribe(&self, id: &str) -> anyhow::Result<Option<StatusUpdate>> {
         let inner = self.lock();
         if let Some(tx) = inner.active.get(id) {

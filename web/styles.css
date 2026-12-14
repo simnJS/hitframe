@@ -1419,6 +1419,94 @@ select {
   background: #000;
 }
 
+/* Live player (progressive playback while the render runs) */
+.live-stage {
+  position: relative;
+}
+
+.live-stage [hidden] {
+  display: none !important;
+}
+
+.progress-host > .live-stage {
+  margin-bottom: 18px;
+}
+
+.live-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+  background: radial-gradient(ellipse at center, rgba(255, 86, 156, 0.1) 0%, rgba(0, 0, 0, 0.72) 70%);
+  pointer-events: none;
+}
+
+.live-overlay-text {
+  margin: 0;
+  max-width: 420px;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
+}
+
+.live-badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(11, 11, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.live-badge.is-stalled {
+  border-color: var(--accent-border);
+  color: #ffd0e3;
+}
+
+.live-badge-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+
+.live-unmute {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+  border: none;
+  box-shadow: 0 4px 16px var(--accent-glow);
+  cursor: pointer;
+}
+
+.live-unmute:hover {
+  background: var(--accent-hover);
+}
+
 .share-actions {
   display: flex;
   align-items: center;

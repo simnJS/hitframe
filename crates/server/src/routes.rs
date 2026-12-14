@@ -33,6 +33,7 @@ use crate::{
     model::{ApiError, ApiResult, RenderStatus, Status, valid_id},
     osu,
     store::{JobInput, StatusUpdate, create_id_dir},
+    stream,
 };
 
 type AppState = State<Arc<App>>;
@@ -69,6 +70,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(index))
         .route("/v/{id}", get(share))
         .route("/media/{file}", get(media))
+        .route("/media/{id}/stream/{file}", get(stream_file))
         .nest_service(
             "/static",
             ServeDir::new(&app.web).append_index_html_on_directories(false),
@@ -474,6 +476,57 @@ async fn media(
         if extension == "osr" {
             headers.insert(header::CONTENT_DISPOSITION, replay_disposition(&render));
         }
+    }
+    Ok(response)
+}
+
+/// Live HLS stream of a render (see `stream.rs`): the playlist is read whole
+/// and never cached (it grows; second-precision validators would serve stale
+/// copies), segments never change once listed.
+async fn stream_file(
+    State(app): AppState,
+    RoutePath((id, file)): RoutePath<(String, String)>,
+    req: Request,
+) -> ApiResult<Response> {
+    subscribe(&app, &id)?;
+    let content_type = stream::content_type(&file).ok_or_else(ApiError::missing)?;
+    let path = stream::dir(&app, &id).join(&file);
+    let mut response = if file == stream::PLAYLIST {
+        match tokio::fs::read(&path).await {
+            Ok(playlist) => (
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+                playlist,
+            )
+                .into_response(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ApiError::missing());
+            }
+            Err(error) => return Err(ApiError::internal(error)),
+        }
+    } else {
+        let mut response = ServeFile::new(path)
+            .try_call(req)
+            .await
+            .map_err(ApiError::internal)?
+            .into_response();
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(ApiError::missing());
+        }
+        if response.status().is_success() {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+        response
+    };
+    if response.status().is_success() {
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
     }
     Ok(response)
 }

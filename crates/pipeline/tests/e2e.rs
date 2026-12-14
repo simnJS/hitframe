@@ -351,6 +351,67 @@ fn chunked_render_publishes_a_live_stream() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Renders at once in one process, as the server runs them: 3 videos of 3
+/// chunks each, so 9 renderers set up and drawing on as many threads.
+#[test]
+fn concurrent_chunked_renders() {
+    if !tools_available() {
+        eprintln!("skipped: ffmpeg / ffprobe not found");
+        return;
+    }
+    let dir = scratch("concurrent");
+    let sim = demo::simulation();
+    let first = sim.first_object_time();
+    let play = Play {
+        sim: Arc::new(sim),
+        skin: Skin::builtin_arc(),
+        background: Some(demo::background(320, 180)),
+        beatmap_dir: None,
+        player_name: None,
+    };
+    let mut options = RenderOptions::default();
+    options.render.width = 320;
+    options.render.height = 180;
+    options.render.fps = 30;
+    // The GPU renderers are under test: 9 NVENC sessions at once (plus other
+    // tests') can exceed the driver's session limit.
+    options.hardware_encoding = false;
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..3)
+            .map(|i| {
+                let job = VideoJob {
+                    output: dir.join(format!("video-{i}.mp4")),
+                    thumbnail: None,
+                    stream_dir: Some(dir.join(format!("stream-{i}"))),
+                    work_dir: dir.join(format!("work-{i}")),
+                    options: options.clone(),
+                    map_time_range: Some((first - 500.0, first + 5500.0)),
+                    chunks: Some(3),
+                };
+                let play = &play;
+                s.spawn(move || {
+                    osu_pipeline::render_play(play, &job, &mut |_| {}, &AtomicBool::new(false))
+                        .map(|summary| (job, summary))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for result in results {
+        let (job, summary) = match result {
+            Err(e) if format!("{e:#}").contains("no GPU adapter") => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+            r => r.unwrap(),
+        };
+        assert_eq!(summary.frames, 180);
+        check_video(&job.output, 320, 180, 30, 180);
+        check_stream(job.stream_dir.as_deref().unwrap(), 180, 3);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn cancelled_render_leaves_no_output() {
     if !tools_available() {

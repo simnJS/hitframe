@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 use crate::{
     Codec, VideoEncoder, VideoOptions, ffmpeg,
+    hls::{LiveChapter, LiveFiles, LiveStream},
     video::{Encoder, frame_bytes, map_video_audio, publish_mp4, video_micros},
 };
 
@@ -24,6 +25,7 @@ pub struct ChunkedEncoder {
     fps: u32,
     output: PathBuf,
     audio: Option<PathBuf>,
+    live: Option<LiveStream>,
 }
 
 /// The frame writer for one chunk. Move each sink to its own render worker.
@@ -37,6 +39,7 @@ pub struct ChunkSink {
 
 struct Work {
     dir: TempDir,
+    live_files: Option<Arc<LiveFiles>>,
     finished: AtomicUsize,
 }
 
@@ -48,6 +51,8 @@ impl ChunkedEncoder {
     /// All sinks use the same encoder (NVENC if selected, otherwise libx264).
     /// Choose the number of chunks for the machine's encoder capacity, and
     /// drive every returned sink to completion before calling [Self::finish].
+    /// When progressive playback is enabled, schedule the first sink first so
+    /// playback can start while later ranges render.
     pub fn start(
         opts: &VideoOptions,
         audio: Option<&Path>,
@@ -75,19 +80,33 @@ impl ChunkedEncoder {
         let output = std::path::absolute(&opts.output)?;
         let audio = audio.map(std::path::absolute).transpose()?;
         let parent = output.parent().context("output path has no parent")?;
+        let live = opts
+            .stream_dir
+            .as_deref()
+            .map(|root| LiveStream::start(root, chunk_frames.len()))
+            .transpose()?;
         let work = Arc::new(Work {
             dir: tempfile::Builder::new()
                 .prefix(".osu-encode-")
                 .tempdir_in(parent)
                 .context("creating temporary directory for video chunks")?,
+            live_files: live.as_ref().map(|live| Arc::clone(&live.files)),
             finished: AtomicUsize::new(0),
         });
         let encoder = Encoder::select(opts)?;
         let mut chunk_opts = opts.clone();
         let mut sinks = Vec::with_capacity(chunk_frames.len());
+        let mut start_frame = 0;
         for (index, &remaining) in chunk_frames.iter().enumerate() {
-            chunk_opts.output = work.dir.path().join(chunk_name(index));
-            let encoder = VideoEncoder::start_chunk(&chunk_opts, bytes, encoder)
+            chunk_opts.output = work.chunks_dir().join(LiveFiles::video_name(index));
+            let live_chapter = work.live_files.as_deref().map(|files| LiveChapter {
+                files,
+                index,
+                audio: audio.as_deref(),
+                start_frame,
+                frames: Some(remaining),
+            });
+            let encoder = VideoEncoder::start_chunk(&chunk_opts, bytes, encoder, live_chapter)
                 .with_context(|| format!("starting video chunk {index}"))?;
             sinks.push(ChunkSink {
                 encoder,
@@ -95,6 +114,7 @@ impl ChunkedEncoder {
                 index,
                 remaining,
             });
+            start_frame += remaining;
         }
         let job = Self {
             work,
@@ -102,6 +122,7 @@ impl ChunkedEncoder {
             fps: opts.fps,
             output,
             audio,
+            live,
         };
         Ok((job, sinks))
     }
@@ -114,7 +135,7 @@ impl ChunkedEncoder {
             "cannot join video before all chunks finish successfully"
         );
         let dir = self.work.dir.path();
-        let manifest = dir.join("video.ffconcat");
+        let manifest = self.work.chunks_dir().join("video.ffconcat");
         let staged = dir.join("joined.mp4");
         fs::write(&manifest, self.manifest()).context("writing video chunk manifest")?;
 
@@ -130,7 +151,11 @@ impl ChunkedEncoder {
             .arg(self.fps.to_string())
             .arg("-movie_timescale")
             .arg((self.fps * 1000).to_string());
-        publish_mp4(command, &staged, &self.output)
+        publish_mp4(command, &staged, &self.output)?;
+        if let Some(live) = self.live {
+            live.finish()?;
+        }
+        Ok(())
     }
 
     fn manifest(&self) -> String {
@@ -146,7 +171,7 @@ impl ChunkedEncoder {
             writeln!(
                 manifest,
                 "file {}\nduration {}.{:06}",
-                chunk_name(index),
+                LiveFiles::video_name(index),
                 duration / 1_000_000,
                 duration % 1_000_000
             )
@@ -188,6 +213,10 @@ impl ChunkSink {
     }
 }
 
-fn chunk_name(index: usize) -> String {
-    format!("chunk-{index}.mp4")
+impl Work {
+    fn chunks_dir(&self) -> &Path {
+        self.live_files
+            .as_ref()
+            .map_or_else(|| self.dir.path(), |files| files.work_dir())
+    }
 }

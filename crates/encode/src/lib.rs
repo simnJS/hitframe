@@ -21,6 +21,7 @@ mod audio;
 mod chunked;
 mod ffmpeg;
 mod frame_pipe;
+mod hls;
 mod video;
 
 pub use audio::mix_audio;
@@ -59,6 +60,9 @@ pub struct VideoOptions {
     /// Use a GPU encoder (NVENC…) when ffmpeg has one that works, else software.
     pub hardware: bool,
     pub output: PathBuf,
+    /// Also publish an EVENT HLS playlist and fMP4 media in this render's directory.
+    #[serde(default)]
+    pub stream_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

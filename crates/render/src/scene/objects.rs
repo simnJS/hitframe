@@ -633,27 +633,57 @@ impl Scene {
             } else {
                 0.0
             };
-            let pos = Vec2::new(self.layout.width / 2.0, self.layout.height - 62.0 * hs);
-            if let Some(tex) = a.spinner_rpm {
-                fb.sprite_at(
-                    &tex,
-                    pos + Vec2::new(0.0, 30.0 * hs),
-                    Vec2::new(0.5, 1.0),
-                    Vec2::splat(hs),
-                    0.0,
-                    rgba(WHITE, alpha),
-                );
-            }
             let text = format!("{:.0}", rpm.min(9999.0));
-            a.text.bold_medium.draw(
-                fb,
-                &format!("{text} RPM"),
-                pos + Vec2::new(0.0, 2.0 * hs),
-                Vec2::new(0.5, 0.5),
-                22.0 * hs,
-                rgba(WHITE, alpha),
-                true,
-            );
+            // Bottom centre, above the hit error meter.
+            let bottom = Vec2::new(self.layout.width / 2.0, self.layout.height - 36.0 * hs);
+            match a.spinner_rpm {
+                Some(tex) => {
+                    // Stable's box carries the "RPM" label: the value goes on
+                    // its right side.
+                    fb.sprite_at(
+                        &tex,
+                        bottom,
+                        Vec2::new(0.5, 1.0),
+                        Vec2::splat(hs),
+                        0.0,
+                        rgba(WHITE, alpha),
+                    );
+                    let right = bottom + Vec2::new(tex.size.x * 0.5 - 14.0, -tex.size.y * 0.5) * hs;
+                    let font = &a.score_font;
+                    if font.covers(&text) {
+                        let k = (tex.size.y * 0.55 / font.measure(&text).y.max(1.0)).min(1.0);
+                        font.draw(
+                            fb,
+                            &text,
+                            right,
+                            Vec2::new(1.0, 0.5),
+                            k * hs,
+                            rgba(WHITE, alpha),
+                        );
+                    } else {
+                        a.text.bold_medium.draw(
+                            fb,
+                            &text,
+                            right,
+                            Vec2::new(1.0, 0.5),
+                            22.0 * hs,
+                            rgba(WHITE, alpha),
+                            true,
+                        );
+                    }
+                }
+                None => {
+                    a.text.bold_medium.draw(
+                        fb,
+                        &format!("{text} RPM"),
+                        bottom - Vec2::new(0.0, 14.0 * hs),
+                        Vec2::new(0.5, 0.5),
+                        22.0 * hs,
+                        rgba(WHITE, alpha),
+                        true,
+                    );
+                }
+            }
         }
     }
 

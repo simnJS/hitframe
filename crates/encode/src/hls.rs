@@ -219,9 +219,14 @@ impl Publisher {
             files,
             chapter: 0,
             seen: 0,
-            playlist: String::from(
-                "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n                 #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n                 #EXT-X-INDEPENDENT-SEGMENTS\n",
-            ),
+            playlist: String::from(concat!(
+                "#EXTM3U\n",
+                "#EXT-X-VERSION:7\n",
+                "#EXT-X-TARGETDURATION:1\n",
+                "#EXT-X-MEDIA-SEQUENCE:0\n",
+                "#EXT-X-PLAYLIST-TYPE:EVENT\n",
+                "#EXT-X-INDEPENDENT-SEGMENTS\n",
+            )),
         };
         while matches!(stop.recv_timeout(POLL), Err(RecvTimeoutError::Timeout)) {
             publisher.update(false)?;

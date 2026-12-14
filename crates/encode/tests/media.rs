@@ -2,10 +2,13 @@ use std::{fs, io::Cursor, path::Path, process::Command, sync::OnceLock, time::In
 
 use anyhow::Result;
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
-use osu_encode::{AudioOptions, Codec, Quality, VideoEncoder, VideoOptions, mix_audio};
+use osu_encode::{
+    AudioOptions, AudioSettings, Codec, Quality, VideoEncoder, VideoOptions, mix_audio,
+};
 use osu_sim::{
-    Difficulty, Grade, HitsoundEvent, HitsoundKind, Mods, Ruleset, SampleSet, Samples, Simulation,
-    sound,
+    Difficulty, Grade, HitObject, HitsoundEvent, HitsoundKind, Judgment, Mods, ObjectKind,
+    ObjectResult, Ruleset, SampleSet, Samples, Simulation, SliderData, SliderResult, SpinnerResult,
+    TimingPoint, sound,
 };
 use osu_skin::Skin;
 use serde_json::Value;
@@ -228,11 +231,13 @@ fn mix_places_hits_and_music_on_the_video_timeline() -> Result<()> {
             hit(2100.0, HitsoundKind::SpinnerBonus),
         ],
     );
-    let opts = AudioOptions {
+    let mut opts = AudioOptions {
         music: Some(music),
         beatmap_dir: Some(dir.path().into()),
         music_volume: 0.5,
         hitsound_volume: 0.8,
+        settings: Default::default(),
+        music_fade_start: None,
         start_map_time: -750.0,
         duration: 2.0,
         output: dir.path().join("mix.wav"),
@@ -254,6 +259,12 @@ fn mix_places_hits_and_music_on_the_video_timeline() -> Result<()> {
     assert!(frame(48_000)[0] > 0.049);
     assert_eq!(frame(91_200), [0.2; 2]);
     assert_eq!(frame(95_999), [0.0; 2]);
+    skin.sounds
+        .insert("normal-hitnormal".to_owned(), sample(0.125, 0.125)?.into());
+    opts.settings.use_beatmap_hitsounds = false;
+    let skin_only = mix_mono(&sim, &skin, &opts)?;
+    assert_eq!(skin_only[24_000], 0.15);
+    assert_eq!(skin_only[48_000], frame(48_000)[0]);
     Ok(())
 }
 
@@ -270,18 +281,29 @@ fn music_trim_and_mod_pitch() -> Result<()> {
         beatmap_dir: None,
         music_volume: 1.0,
         hitsound_volume: 0.0,
+        settings: Default::default(),
+        music_fade_start: None,
         start_map_time: 300.0,
         duration: 0.5,
         output: dir.path().join("mix.wav"),
     };
-    for (rate, mods, acronyms, hz) in [
-        (1.5, Mods(Mods::DOUBLE_TIME), &[][..], 440),
-        (0.75, Mods(Mods::HALF_TIME), &[][..], 440),
-        (1.5, Mods(Mods::NIGHTCORE), &[][..], 660),
-        (1.5, Mods::default(), &["NC"][..], 660),
-        (0.75, Mods::default(), &["DC"][..], 330),
+    for (rate, mods, acronyms, keep_pitch, hz) in [
+        (1.5, Mods(Mods::DOUBLE_TIME), &[][..], true, 440),
+        (0.75, Mods(Mods::HALF_TIME), &[][..], true, 440),
+        (1.5, Mods(Mods::DOUBLE_TIME), &[][..], false, 660),
+        (0.75, Mods(Mods::HALF_TIME), &[][..], false, 330),
+        (1.5, Mods(Mods::NIGHTCORE), &[][..], true, 660),
+        (1.5, Mods::default(), &["NC"][..], true, 660),
+        (0.75, Mods::default(), &["DC"][..], true, 330),
     ] {
         let sim = simulation(rate, mods, acronyms, vec![]);
+        let opts = AudioOptions {
+            settings: AudioSettings {
+                keep_pitch_on_rate_change: keep_pitch,
+                ..opts.settings
+            },
+            ..opts.clone()
+        };
         let mut wav = WavReader::open(mix_audio(&sim, &Skin::empty(), &opts)?)?;
         assert_eq!(wav.duration(), RATE / 2);
         let samples: Vec<_> = wav.samples::<f32>().step_by(2).collect::<Result<_, _>>()?;
@@ -325,6 +347,8 @@ fn mix_three_minutes() -> Result<()> {
         beatmap_dir: None,
         music_volume: 0.5,
         hitsound_volume: 0.8,
+        settings: Default::default(),
+        music_fade_start: None,
         start_map_time: -750.0,
         duration: 180.0,
         output: dir.path().join("mix.wav"),
@@ -336,5 +360,258 @@ fn mix_three_minutes() -> Result<()> {
         start.elapsed().as_secs_f64()
     );
     assert_eq!(WavReader::open(mixed)?.duration(), RATE * 180);
+    Ok(())
+}
+
+fn mix_mono(sim: &Simulation, skin: &Skin, opts: &AudioOptions) -> Result<Vec<f32>> {
+    Ok(WavReader::open(mix_audio(sim, skin, opts)?)?
+        .samples::<f32>()
+        .step_by(2)
+        .collect::<Result<_, _>>()?)
+}
+
+fn object(start_time: f64, end_time: f64, kind: ObjectKind) -> HitObject {
+    HitObject {
+        index: 0,
+        start_time,
+        end_time,
+        pos: Default::default(),
+        end_pos: Default::default(),
+        stack_height: 0,
+        new_combo: true,
+        combo_number: 1,
+        combo_color_index: 0,
+        kind,
+        samples: hit(0.0, HitsoundKind::Hit).samples,
+    }
+}
+
+fn object_result(judged_at: f64) -> ObjectResult {
+    ObjectResult {
+        judgment: Judgment::Great,
+        judged_at,
+        hit_time: None,
+        hit_error: None,
+        head_judgment: Judgment::Great,
+        slider: None,
+        spinner: None,
+    }
+}
+
+#[test]
+fn master_gain_and_signed_offsets_move_music_and_hits_together() -> Result<()> {
+    if !ffmpeg_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let music = dir.path().join("song.wav");
+    write_tone(&music, RATE as usize * 2)?;
+    let mut opts = AudioOptions {
+        music: Some(music),
+        music_volume: 1.0,
+        hitsound_volume: 1.0,
+        duration: 1.0,
+        output: dir.path().join("mix.wav"),
+        ..Default::default()
+    };
+    let sim = simulation(
+        1.5,
+        Mods(Mods::DOUBLE_TIME),
+        &[],
+        vec![hit(300.0, HitsoundKind::Hit)],
+    );
+    let skin = Skin::empty();
+    let reference = mix_mono(&sim, &skin, &opts)?;
+    opts.settings.master_volume = 0.5;
+    opts.settings.audio_offset_ms = 50;
+    let delayed = mix_mono(&sim, &skin, &opts)?;
+    let shift = RATE as usize / 20;
+    assert!(delayed[..shift].iter().all(|&x| x == 0.0));
+    assert!(
+        delayed[shift..]
+            .iter()
+            .zip(&reference)
+            .all(|(&x, &y)| (x - 0.5 * y).abs() < 1e-6)
+    );
+    opts.settings.audio_offset_ms = -50;
+    let advanced = mix_mono(&sim, &skin, &opts)?;
+    assert!(
+        advanced
+            .iter()
+            .zip(&reference[shift..])
+            .all(|(&x, &y)| (x - 0.5 * y).abs() < 1e-6)
+    );
+
+    opts.settings.master_volume = 0.0;
+    assert!(mix_mono(&sim, &skin, &opts)?.iter().all(|&x| x == 0.0));
+    Ok(())
+}
+
+#[test]
+fn slider_loops_follow_tracking_and_spinner_toggle_controls_spin_and_bonus() -> Result<()> {
+    if !ffmpeg_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut opts = AudioOptions {
+        hitsound_volume: 1.0,
+        duration: 2.0,
+        output: dir.path().join("mix.wav"),
+        ..Default::default()
+    };
+    let mut skin = Skin::empty();
+    for (name, value) in [
+        ("combobreak", 0.5),
+        ("spinnerbonus", 0.5),
+        ("normal-sliderslide", 0.2),
+        ("soft-sliderwhistle", 0.4),
+    ] {
+        skin.sounds
+            .insert(name.to_owned(), sample(value, value)?.into());
+    }
+    let mut sim = simulation(
+        1.0,
+        Mods::default(),
+        &[],
+        vec![
+            hit(50.0, HitsoundKind::ComboBreak),
+            hit(1800.0, HitsoundKind::SpinnerBonus),
+        ],
+    );
+    sim.objects.push(object(
+        100.0,
+        500.0,
+        ObjectKind::Slider(SliderData {
+            path: vec![],
+            spans: 1,
+            span_duration: 400.0,
+            length: 0.0,
+            ticks: vec![],
+            node_samples: vec![],
+        }),
+    ));
+    sim.objects.push(object(700.0, 1700.0, ObjectKind::Spinner));
+    sim.results.push(ObjectResult {
+        slider: Some(SliderResult {
+            tracking: vec![(125.0, 250.0), (300.0, 500.0)],
+            ..Default::default()
+        }),
+        ..object_result(500.0)
+    });
+    sim.results.push(ObjectResult {
+        spinner: Some(SpinnerResult {
+            rotation: vec![(700.0, 0.0), (1700.0, 4.0 * std::f32::consts::TAU)],
+            spins_required: 4.0,
+            ..Default::default()
+        }),
+        ..object_result(1700.0)
+    });
+    let frame = |ms| ms * (RATE as usize / 1000);
+    let baseline = mix_mono(&sim, &skin, &opts)?;
+    assert_eq!(baseline[frame(50)], 0.25);
+    assert_eq!(baseline[frame(180)], 0.0);
+    assert_eq!(baseline[frame(1800)], 0.25);
+    let crossings = |start, end| {
+        baseline[frame(start)..frame(end)]
+            .windows(2)
+            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+            .count()
+    };
+    let early = crossings(750, 850);
+    let late = crossings(1550, 1650);
+    assert!(
+        early > 10 && late > early + 15,
+        "crossings: {early} early, {late} late"
+    );
+
+    opts.settings.slider_slide_sounds = true;
+    opts.settings.combo_break_sound = false;
+    opts.settings.spinner_sounds = false;
+    let custom = mix_mono(&sim, &skin, &opts)?;
+    assert_eq!(custom[frame(50)], 0.0);
+    assert_eq!(custom[frame(124)], 0.0);
+    assert_eq!(custom[frame(180)], 0.3);
+    assert_eq!(custom[frame(275)], 0.0);
+    assert_eq!(custom[frame(380)], 0.3);
+    assert_eq!(custom[frame(500)], 0.0);
+    assert!(custom[frame(700)..].iter().all(|&x| x == 0.0));
+    Ok(())
+}
+
+#[test]
+fn nightcore_drum_pattern_uses_timing_points_and_only_plays_with_nc() -> Result<()> {
+    if !ffmpeg_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut opts = AudioOptions {
+        hitsound_volume: 1.0,
+        duration: 5.0,
+        output: dir.path().join("mix.wav"),
+        ..Default::default()
+    };
+    let mut skin = Skin::empty();
+    for (name, value) in [("kick", 0.4), ("clap", 0.6), ("hat", 0.2), ("finish", 0.8)] {
+        skin.sounds
+            .insert(format!("nightcore-{name}"), sample(value, value)?.into());
+    }
+    let mut sim = simulation(1.5, Mods::default(), &["NC"], vec![]);
+    sim.objects.push(object(0.0, 7200.0, ObjectKind::Circle));
+    sim.info.timing_points = vec![TimingPoint {
+        time: 0.0,
+        beat_length: 375.0,
+        meter: 4,
+    }];
+    let mixed = mix_mono(&sim, &skin, &opts)?;
+    for (ms, amplitude) in [
+        (0, 0.6),
+        (125, 0.1),
+        (250, 0.3),
+        (500, 0.2),
+        (750, 0.3),
+        (4000, 0.6),
+    ] {
+        assert_eq!(mixed[ms * (RATE as usize / 1000)], amplitude);
+    }
+    opts.settings.nightcore_beats = false;
+    assert!(mix_mono(&sim, &skin, &opts)?.iter().all(|&x| x == 0.0));
+    opts.settings.nightcore_beats = true;
+    sim.mod_acronyms = vec!["DT".into()];
+    assert!(mix_mono(&sim, &skin, &opts)?.iter().all(|&x| x == 0.0));
+    Ok(())
+}
+
+#[test]
+fn results_fade_applies_to_music_only() -> Result<()> {
+    if !ffmpeg_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let music = dir.path().join("song.wav");
+    write_tone(&music, RATE as usize)?;
+    let mut opts = AudioOptions {
+        music: Some(music),
+        music_volume: 1.0,
+        hitsound_volume: 1.0,
+        duration: 1.25,
+        output: dir.path().join("mix.wav"),
+        ..Default::default()
+    };
+    let mut skin = Skin::empty();
+    skin.sounds
+        .insert("combobreak".into(), sample(0.5, 0.5)?.into());
+    let sim = simulation(
+        1.0,
+        Mods::default(),
+        &[],
+        vec![hit(1100.0, HitsoundKind::ComboBreak)],
+    );
+    let original = mix_mono(&sim, &skin, &opts)?;
+    opts.music_fade_start = Some(0.5);
+    let faded = mix_mono(&sim, &skin, &opts)?;
+    assert_eq!(faded[..24000], original[..24000]);
+    assert!((faded[36015] / original[36015] - 0.5).abs() < 0.01);
+    assert_eq!(faded[47999], 0.0);
+    assert_eq!(faded[52800], 0.25);
     Ok(())
 }

@@ -28,7 +28,7 @@ mod timeline;
 use progress::Reporter;
 
 pub use osr;
-pub use osu_encode::{Codec, Quality};
+pub use osu_encode::{AudioSettings, Codec, Quality};
 pub use osu_renderer::{HudSettings, RenderSettings};
 pub use osu_sim::{BeatmapInfo, Grade, Stats};
 pub use timeline::Timeline;
@@ -50,6 +50,7 @@ pub struct RenderOptions {
     pub music_volume: f32,
     /// 0.0..=1.0
     pub hitsound_volume: f32,
+    pub audio: AudioSettings,
     /// Start shortly before the first object instead of at the song's start.
     pub skip_intro: bool,
 }
@@ -63,6 +64,7 @@ impl Default for RenderOptions {
             hardware_encoding: true,
             music_volume: 0.6,
             hitsound_volume: 0.6,
+            audio: AudioSettings::default(),
             skip_intro: true,
         }
     }
@@ -390,7 +392,7 @@ fn load_background(dir: &Path, name: &str) -> Option<RgbaImage> {
 
 impl RenderOptions {
     /// Check the values the pipeline cannot render (odd or huge sizes, frame
-    /// rate out of range, volumes out of 0..=1).
+    /// rate, volumes or audio offset out of range).
     pub fn validate(&self) -> Result<()> {
         let r = &self.render;
         ensure!(
@@ -422,7 +424,7 @@ impl RenderOptions {
                 "the {name} volume must be between 0 and 1 (got {v})"
             );
         }
-        Ok(())
+        self.audio.validate()
     }
 }
 
@@ -445,11 +447,18 @@ fn render_video(
     let options = &job.options;
     let settings = render_settings(play, options)?;
     let sim = &play.sim;
-    let mut timeline = Timeline::for_play(sim, settings.fps, options.skip_intro);
-    if let Some((start, end)) = job.map_time_range {
+    let mut play_timeline = Timeline::for_play(sim, settings.fps, options.skip_intro);
+    let (timeline, music_fade_start) = if let Some((start, end)) = job.map_time_range {
         ensure!(start < end, "empty time range {start}..{end}");
-        timeline = Timeline::between(start, end, settings.fps, timeline.clock_rate);
-    }
+        play_timeline = Timeline::between(start, end, settings.fps, play_timeline.clock_rate);
+        (play_timeline, None)
+    } else {
+        play_timeline.with_results(sim, settings.clamped().results_screen_s)
+    };
+    let thumbnail = job
+        .thumbnail
+        .as_deref()
+        .map(|path| (thumbnail_time(sim, &play_timeline), path));
     let mut timings = Vec::new();
     let mut lap = {
         let mut t = Instant::now();
@@ -481,8 +490,10 @@ fn render_video(
         beatmap_dir: play.beatmap_dir.clone(),
         music_volume: options.music_volume,
         hitsound_volume: options.hitsound_volume,
+        settings: options.audio,
         start_map_time: timeline.start,
         duration: timeline.duration_s(),
+        music_fade_start,
         output: audio_path.clone(),
     };
     // What the renderer will hand out (it falls back to RGBA for odd sizes,
@@ -572,7 +583,7 @@ fn render_video(
             sinks,
             &timeline,
             &chunks,
-            job.thumbnail.as_deref().map(|path| (sim.as_ref(), path)),
+            thumbnail,
             progress,
             cancel,
         )?;
@@ -722,7 +733,7 @@ fn render_chunks(
     sinks: Vec<Sink>,
     timeline: &Timeline,
     chunks: &[u64],
-    thumbnail: Option<(&Simulation, &Path)>,
+    thumbnail: Option<(f64, &Path)>,
     progress: &mut Reporter,
     cancel: &AtomicBool,
 ) -> Result<Vec<f64>> {
@@ -755,8 +766,8 @@ fn render_chunks(
                         Ok(())
                     })?;
                     // The encoder finishes the last frames meanwhile.
-                    if let Some((sim, path)) = thumbnail {
-                        write_thumbnail(renderer, sim, timeline, path)?;
+                    if let Some((time, path)) = thumbnail {
+                        write_thumbnail(renderer, time, path)?;
                     }
                     sink.finish()
                         .with_context(|| format!("encoding video chunk {index}"))
@@ -809,13 +820,7 @@ const THUMBNAIL_WIDTH: u32 = 1280;
 
 /// A frame from the middle of the play (objects on screen, HUD filled in), as
 /// a JPEG.
-fn write_thumbnail(
-    renderer: &mut Renderer,
-    sim: &Simulation,
-    timeline: &Timeline,
-    path: &Path,
-) -> Result<()> {
-    let time = thumbnail_time(sim, timeline);
+fn write_thumbnail(renderer: &mut Renderer, time: f64, path: &Path) -> Result<()> {
     let image = renderer
         .render_image(time)
         .context("rendering the thumbnail")?;
@@ -908,6 +913,35 @@ impl Drop for WorkDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_options_default_and_validate_independently() {
+        let mut options: RenderOptions =
+            serde_json::from_str(r#"{"audio":{"audio_offset_ms":50,"combo_break_sound":false}}"#)
+                .unwrap();
+        assert_eq!(
+            options.audio,
+            AudioSettings {
+                audio_offset_ms: 50,
+                combo_break_sound: false,
+                ..AudioSettings::default()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<RenderOptions>("{}").unwrap().audio,
+            AudioSettings::default()
+        );
+        options.validate().unwrap();
+        for offset in [-201, -200, 200, 201] {
+            options.audio.audio_offset_ms = offset;
+            assert_eq!(options.validate().is_ok(), (-200..=200).contains(&offset));
+        }
+        options.audio.audio_offset_ms = 0;
+        for volume in [-0.01, 0.0, 1.0, 1.01, f32::NAN] {
+            options.audio.master_volume = volume;
+            assert_eq!(options.validate().is_ok(), (0.0..=1.0).contains(&volume));
+        }
+    }
 
     #[test]
     fn frames_split_in_consecutive_near_equal_chunks() {

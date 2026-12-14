@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use osu_sim::{HitsoundEvent, HitsoundKind, SampleSet, Simulation, sound};
+use osu_sim::{HitsoundEvent, HitsoundKind, SampleSet, Samples, Simulation, sound};
 use osu_skin::Skin;
 use symphonia::core::{
     audio::{AudioBufferRef, SampleBuffer},
@@ -24,6 +24,7 @@ use crate::{AudioOptions, ffmpeg};
 
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
+const FRAMES_PER_MS: f64 = RATE as f64 / 1000.0;
 const EXTENSIONS: [&str; 3] = ["wav", "ogg", "mp3"];
 #[cfg(target_endian = "little")]
 const PCM_FORMAT: &str = "f32le";
@@ -31,8 +32,9 @@ const PCM_FORMAT: &str = "f32le";
 const PCM_FORMAT: &str = "f32be";
 
 /// Mix the play's audio track (music + hitsounds) on the video timeline.
-/// DT/HT preserve music pitch. NC/DC shift it with the clock rate.
+/// NC/DC always shift music pitch. For other mods this is configurable.
 pub fn mix_audio(sim: &Simulation, skin: &Skin, opts: &AudioOptions) -> Result<PathBuf> {
+    opts.settings.validate()?;
     let clock_rate = sim.difficulty.clock_rate;
     ensure!(
         clock_rate.is_finite() && clock_rate > 0.0,
@@ -56,54 +58,52 @@ pub fn mix_audio(sim: &Simulation, skin: &Skin, opts: &AudioOptions) -> Result<P
         .context("allocating audio mix")?;
     mix.resize(frames as usize, [0.0; CHANNELS]);
 
+    let settings = opts.settings;
     let timeline = Timeline {
         start: opts.start_map_time,
         clock_rate,
+        offset: i64::from(settings.audio_offset_ms) * i64::from(RATE / 1000),
     };
-    let shift_pitch = sim.mods.nc()
-        || sim
-            .mod_acronyms
-            .iter()
-            .any(|name| matches!(name.as_str(), "NC" | "DC"));
-    let delay = timeline.frame(0.0).max(0) as usize;
-    if let Some(path) = opts.music.as_deref()
-        && opts.music_volume > 0.0
-        && delay < mix.len()
-    {
-        decode_music(
-            path,
-            timeline,
-            shift_pitch,
-            opts.music_volume,
-            &mut mix[delay..],
-        )?;
-    }
+    let nightcore = sim.mods.nc() || sim.mod_acronyms.iter().any(|name| name == "NC");
+    let shift_pitch = !settings.keep_pitch_on_rate_change
+        || nightcore
+        || sim.mod_acronyms.iter().any(|name| name == "DC");
 
-    if opts.hitsound_volume > 0.0 && !sim.hitsounds.is_empty() {
-        let mut samples = Hitsounds::new(skin, opts.beatmap_dir.as_deref())?;
-        for event in &sim.hitsounds {
-            let frame = timeline.frame(event.time);
-            let gain = event.samples.volume.clamp(0.0, 1.0) * opts.hitsound_volume;
-            if !event.time.is_finite() || !(gain > 0.0 && frame < mix.len() as i64) {
-                continue;
-            }
-            for (name, filename) in sample_names(event, skin.ini.layered_hit_sounds) {
-                if let Some(sample) = samples.resolve(&name, event.samples.custom_index, filename) {
-                    let source_offset = frame.saturating_neg().max(0) as usize;
-                    let dest_offset = frame.max(0) as usize;
-                    if let Some(source) = sample.get(source_offset..) {
-                        for (out, input) in mix[dest_offset..].iter_mut().zip(source) {
-                            out[0] += input[0] * gain;
-                            out[1] += input[1] * gain;
-                        }
+    if settings.master_volume > 0.0 {
+        // Trim music to the requested map range, then move it in video time,
+        // after any playback-rate conversion.
+        let music_start = timeline
+            .unshifted_frame(0.0)
+            .max(0)
+            .saturating_add(timeline.offset);
+        let delay = music_start.max(0) as usize;
+        if let Some(path) = opts.music.as_deref()
+            && opts.music_volume > 0.0
+            && delay < mix.len()
+        {
+            let music = &mut mix[delay..];
+            let skip = music_start.saturating_neg().max(0) as usize;
+            let written =
+                decode_music(path, timeline, shift_pitch, opts.music_volume, skip, music)?;
+            if let Some(start_s) = opts.music_fade_start {
+                let start = ((start_s * f64::from(RATE)).round() as usize).saturating_sub(delay);
+                if let Some(tail) = music[..written].get_mut(start..) {
+                    let span = tail.len().saturating_sub(1).max(1) as f32;
+                    for (i, frame) in tail.iter_mut().enumerate() {
+                        let gain = 1.0 - i as f32 / span;
+                        frame.iter_mut().for_each(|value| *value *= gain);
                     }
                 }
             }
         }
+
+        if opts.hitsound_volume > 0.0 {
+            mix_effects(sim, skin, opts, timeline, nightcore, &mut mix)?;
+        }
     }
 
     for value in mix.as_flattened_mut() {
-        *value = limit(*value);
+        *value = limit(*value * settings.master_volume);
     }
     write_mix(&opts.output, &mix)?;
     Ok(opts.output.clone())
@@ -113,14 +113,19 @@ pub fn mix_audio(sim: &Simulation, skin: &Skin, opts: &AudioOptions) -> Result<P
 struct Timeline {
     start: f64,
     clock_rate: f64,
+    offset: i64,
 }
 
 impl Timeline {
     fn frame(self, map_ms: f64) -> i64 {
-        ((map_ms - self.start) / self.clock_rate * (f64::from(RATE) / 1000.0)).round() as i64
+        self.unshifted_frame(map_ms).saturating_add(self.offset)
     }
 
-    fn music_filter(self, shift_pitch: bool, volume: f32, frames: usize) -> String {
+    fn unshifted_frame(self, map_ms: f64) -> i64 {
+        ((map_ms - self.start) / self.clock_rate * FRAMES_PER_MS).round() as i64
+    }
+
+    fn music_filter(self, shift_pitch: bool, volume: f32, skip: usize, frames: usize) -> String {
         let mut filters = Vec::new();
         if self.start > 0.0 {
             filters.push(format!("atrim=start={:.9}", self.start / 1000.0));
@@ -147,7 +152,7 @@ impl Timeline {
         filters.extend([
             format!("volume={volume}"),
             format!("aresample={RATE}"),
-            format!("atrim=end_sample={frames}"),
+            format!("atrim=start_sample={skip}:end_sample={}", skip + frames),
         ]);
         filters.join(",")
     }
@@ -158,13 +163,14 @@ fn decode_music(
     timeline: Timeline,
     shift_pitch: bool,
     volume: f32,
+    skip: usize,
     destination: &mut [[f32; CHANNELS]],
-) -> Result<()> {
+) -> Result<usize> {
     let output = ffmpeg::command()
         .arg("-i")
         .arg(std::path::absolute(path)?)
         .args(["-map", "0:a:0", "-af"])
-        .arg(timeline.music_filter(shift_pitch, volume, destination.len()))
+        .arg(timeline.music_filter(shift_pitch, volume, skip, destination.len()))
         .args(["-ac", "2", "-f", PCM_FORMAT, "pipe:1"])
         .output()
         .with_context(|| format!("starting ffmpeg to decode music {}", path.display()))?;
@@ -180,7 +186,7 @@ fn decode_music(
         "ffmpeg returned excess music samples"
     );
     bytes[..output.stdout.len()].copy_from_slice(&output.stdout);
-    Ok(())
+    Ok(output.stdout.len() / size_of::<[f32; CHANNELS]>())
 }
 
 fn write_mix(path: &Path, mix: &[[f32; CHANNELS]]) -> Result<()> {
@@ -240,14 +246,207 @@ fn set_name(set: SampleSet) -> &'static str {
     }
 }
 
-fn sample_names(event: &HitsoundEvent, layered: bool) -> Vec<(String, Option<&str>)> {
+fn mix_effects(
+    sim: &Simulation,
+    skin: &Skin,
+    opts: &AudioOptions,
+    timeline: Timeline,
+    nightcore: bool,
+    mix: &mut [[f32; CHANNELS]],
+) -> Result<()> {
+    let settings = opts.settings;
+    let beatmap_dir = opts
+        .beatmap_dir
+        .as_deref()
+        .filter(|_| settings.use_beatmap_hitsounds);
+    let mut samples = Hitsounds::new(skin, beatmap_dir)?;
+    let volume = opts.hitsound_volume;
+    for event in &sim.hitsounds {
+        let frame = timeline.frame(event.time);
+        let gain = event.samples.volume.clamp(0.0, 1.0) * volume;
+        if !event.time.is_finite() || !(gain > 0.0 && frame < mix.len() as i64) {
+            continue;
+        }
+        match event.kind {
+            HitsoundKind::ComboBreak if !settings.combo_break_sound => continue,
+            HitsoundKind::SpinnerBonus if !settings.spinner_sounds => continue,
+            _ => {}
+        }
+        for (name, filename) in sample_names(
+            event,
+            skin.ini.layered_hit_sounds,
+            settings.use_beatmap_hitsounds,
+        ) {
+            if let Some(sample) = samples.resolve(&name, event.samples.custom_index, filename) {
+                mix_sample(mix, sample, frame, gain);
+            }
+        }
+    }
+
+    for (object, result) in sim.objects.iter().zip(&sim.results) {
+        if settings.slider_slide_sounds
+            && let (Some(slider), Some(result)) = (object.slider(), &result.slider)
+        {
+            let info = slider.node_samples.first().unwrap_or(&object.samples);
+            let layers = slider_loop_names(info);
+            let gain = info.volume.clamp(0.0, 1.0) * volume;
+            for name in layers.into_iter().flatten() {
+                if let Some(sample) = samples.resolve(&name, 0, None) {
+                    for &(start, end) in &result.tracking {
+                        let start = timeline.frame(start.max(object.start_time));
+                        let end = timeline.frame(end.min(object.end_time));
+                        mix_loop(mix, sample, start..end, gain, |_| 1.0);
+                    }
+                }
+            }
+        }
+        if settings.spinner_sounds
+            && let Some(spinner) = &result.spinner
+            && let Some(first) = spinner.rotation.windows(2).position(|p| p[0].1 != p[1].1)
+            && let Some(sample) = samples.resolve("spinnerspin", 0, None)
+        {
+            let rotation = &spinner.rotation;
+            let start_time = object.start_time.max(rotation[first].0);
+            let start = timeline.frame(start_time);
+            let end = timeline.frame(object.end_time);
+            let required = f64::from(spinner.spins_required.max(1.0)) * std::f64::consts::TAU;
+            let mut cursor = first;
+            let mut progress = 0.0f64;
+            mix_loop(mix, sample, start..end, volume, |frame| {
+                let t = start_time + (frame - start) as f64 / FRAMES_PER_MS * timeline.clock_rate;
+                while cursor + 1 < rotation.len() && rotation[cursor + 1].0 <= t {
+                    cursor += 1;
+                }
+                let (from, angle) = rotation[cursor];
+                let angle = if let Some(&(to, next)) = rotation.get(cursor + 1) {
+                    f64::from(angle)
+                        + f64::from(next - angle) * ((t - from) / (to - from)).clamp(0.0, 1.0)
+                } else {
+                    f64::from(angle)
+                };
+                progress = progress.max((angle.abs() / required).min(1.0));
+                1.0 + 1.5 * progress
+            });
+        }
+    }
+
+    if settings.nightcore_beats && nightcore {
+        mix_nightcore(sim, timeline, volume, &mut samples, mix);
+    }
+    Ok(())
+}
+
+fn slider_loop_names(info: &Samples) -> [Option<String>; 2] {
+    [
+        Some(format!("{}-sliderslide", set_name(info.sample_set))),
+        (info.sounds & sound::WHISTLE != 0)
+            .then(|| format!("{}-sliderwhistle", set_name(info.addition_set))),
+    ]
+}
+
+fn mix_sample(mix: &mut [[f32; CHANNELS]], sample: &[[f32; CHANNELS]], frame: i64, gain: f32) {
+    let source = frame.saturating_neg().max(0) as usize;
+    let dest = frame.max(0) as usize;
+    if let (Some(out), Some(input)) = (mix.get_mut(dest..), sample.get(source..)) {
+        for (out, input) in out.iter_mut().zip(input) {
+            out[0] += input[0] * gain;
+            out[1] += input[1] * gain;
+        }
+    }
+}
+
+fn mix_loop(
+    mix: &mut [[f32; CHANNELS]],
+    sample: &[[f32; CHANNELS]],
+    frames: std::ops::Range<i64>,
+    gain: f32,
+    mut pitch: impl FnMut(i64) -> f64,
+) {
+    const FADE_FRAMES: f32 = RATE as f32 * 0.005;
+    let end = frames.end.min(mix.len() as i64);
+    if frames.start.max(0) >= end || gain == 0.0 {
+        return;
+    }
+    let mut phase = 0.0;
+    for frame in frames.start..end {
+        let index = phase as usize;
+        let fraction = (phase - index as f64) as f32;
+        if let Ok(frame_index) = usize::try_from(frame) {
+            let first = sample[index];
+            let next = sample[(index + 1) % sample.len()];
+            let edge = (frame - frames.start).min(frames.end - frame - 1) as f32;
+            let amplitude = gain * (edge / FADE_FRAMES).min(1.0);
+            for (ch, out) in mix[frame_index].iter_mut().enumerate() {
+                *out += (first[ch] + (next[ch] - first[ch]) * fraction) * amplitude;
+            }
+        }
+        phase = (phase + pitch(frame)) % sample.len() as f64;
+    }
+}
+
+fn mix_nightcore(
+    sim: &Simulation,
+    timeline: Timeline,
+    volume: f32,
+    samples: &mut Hitsounds<'_>,
+    mix: &mut [[f32; CHANNELS]],
+) {
+    // Kick and clap on the beat, hats on subdivisions, crash every four bars.
+    // https://github.com/ppy/osu/blob/master/osu.Game/Rulesets/Mods/ModNightcore.cs
+    let points = &sim.info.timing_points;
+    let play_end = sim.last_object_time();
+    for (i, point) in points.iter().enumerate() {
+        let step = point.beat_length / 2.0;
+        let end = points
+            .get(i + 1)
+            .map_or(play_end, |next| next.time.min(play_end));
+        if !point.time.is_finite() || !step.is_finite() || step < 1.0 {
+            continue;
+        }
+        let bar = u64::from(point.meter.max(1)) * 2;
+        let first = ((-point.time / step).ceil().max(0.0)) as u64;
+        for index in first.. {
+            let time = point.time + index as f64 * step;
+            let frame = timeline.frame(time);
+            if time >= end || frame >= mix.len() as i64 {
+                break;
+            }
+            let beat = index % bar;
+            let name = match (point.meter, beat) {
+                (3, 0) => "nightcore-kick",
+                (3, 3) => "nightcore-clap",
+                (3, _) => "nightcore-hat",
+                (_, n) if n % 4 == 0 => "nightcore-kick",
+                (_, n) if n % 4 == 2 => "nightcore-clap",
+                _ => "nightcore-hat",
+            };
+            if let Some(sample) = samples.resolve(name, 0, None) {
+                mix_sample(mix, sample, frame, volume * 0.5);
+            }
+            if index % (bar * 4) == 0
+                && let Some(sample) = samples.resolve("nightcore-finish", 0, None)
+            {
+                mix_sample(mix, sample, frame, volume * 0.5);
+            }
+        }
+    }
+}
+
+fn sample_names(
+    event: &HitsoundEvent,
+    layered: bool,
+    beatmap: bool,
+) -> Vec<(String, Option<&str>)> {
     const ADDITIONS: [(u8, &str); 3] = [
         (sound::WHISTLE, "hitwhistle"),
         (sound::FINISH, "hitfinish"),
         (sound::CLAP, "hitclap"),
     ];
     let samples = &event.samples;
-    let filename = samples.filename.as_deref().filter(|name| !name.is_empty());
+    let filename = samples
+        .filename
+        .as_deref()
+        .filter(|name| beatmap && !name.is_empty());
     let set = set_name(samples.sample_set);
     match event.kind {
         HitsoundKind::Hit => {
@@ -279,6 +478,7 @@ enum Source {
 
 struct Hitsounds<'a> {
     skin: &'a Skin,
+    fallback: std::sync::Arc<Skin>,
     beatmap: HashMap<String, PathBuf>,
     decoded: HashMap<Source, Option<Vec<[f32; CHANNELS]>>>,
 }
@@ -320,6 +520,7 @@ impl<'a> Hitsounds<'a> {
         }
         Ok(Self {
             skin,
+            fallback: Skin::builtin_arc(),
             beatmap,
             decoded: HashMap::new(),
         })
@@ -367,7 +568,10 @@ impl<'a> Hitsounds<'a> {
                         Source::Skin(name) => {
                             // Skin::sound chooses the supplied file before the
                             // fallback. An empty override is an intentional mute.
-                            let bytes = self.skin.sound(name)?;
+                            let bytes = self
+                                .skin
+                                .sound(name)
+                                .or_else(|| self.fallback.sound(name))?;
                             if bytes.is_empty() {
                                 return None;
                             }
@@ -505,7 +709,7 @@ mod tests {
                 filename: None,
             },
         };
-        let layers = sample_names(&event, true);
+        let layers = sample_names(&event, true, true);
         let names: Vec<_> = layers.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
@@ -516,10 +720,10 @@ mod tests {
                 "soft-hitclap"
             ]
         );
-        assert_eq!(sample_names(&event, false), layers[1..]);
+        assert_eq!(sample_names(&event, false, true), layers[1..]);
         event.samples.sounds = 0;
         assert_eq!(
-            sample_names(&event, false),
+            sample_names(&event, false, true),
             [("drum-hitnormal".to_owned(), None)]
         );
         for (kind, expected) in [
@@ -528,7 +732,10 @@ mod tests {
             (HitsoundKind::SpinnerBonus, "spinnerbonus"),
         ] {
             event.kind = kind;
-            assert_eq!(sample_names(&event, true), [(expected.to_owned(), None)]);
+            assert_eq!(
+                sample_names(&event, true, true),
+                [(expected.to_owned(), None)]
+            );
         }
     }
 
@@ -595,31 +802,33 @@ mod tests {
         let dt = Timeline {
             start: -750.0,
             clock_rate: 1.5,
+            offset: 0,
         };
         assert_eq!(dt.frame(0.0), 24_000);
         assert_eq!(dt.frame(750.0), 48_000);
         assert_eq!(dt.frame(-900.0), -4_800);
         assert!(
-            dt.music_filter(false, 0.5, 48_000)
+            dt.music_filter(false, 0.5, 0, 48_000)
                 .starts_with("atempo=1.5,")
         );
         assert!(
-            dt.music_filter(true, 0.5, 48_000)
+            dt.music_filter(true, 0.5, 0, 48_000)
                 .starts_with("aresample=48000,asetrate=72000,")
         );
 
         let ht = Timeline {
             start: 300.0,
             clock_rate: 0.75,
+            offset: 0,
         };
         assert_eq!(ht.frame(0.0), -19_200);
         assert_eq!(ht.frame(1050.0), 48_000);
         assert!(
-            ht.music_filter(false, 1.0, 48_000)
+            ht.music_filter(false, 1.0, 0, 48_000)
                 .starts_with("atrim=start=0.300000000,asetpts=PTS-STARTPTS,atempo=0.75,")
         );
         assert!(
-            ht.music_filter(true, 1.0, 48_000)
+            ht.music_filter(true, 1.0, 0, 48_000)
                 .contains("asetrate=36000,")
         );
     }

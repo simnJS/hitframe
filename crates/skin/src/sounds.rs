@@ -46,6 +46,23 @@ pub fn generate_builtin_sounds() -> HashMap<String, Arc<Vec<u8>>> {
     // Special gameplay sounds
     insert("combobreak", synth_combobreak());
     insert("spinnerbonus", synth_spinnerbonus());
+    insert("spinnerspin", synth_loop(180.0, 0.21, 0.10));
+    for (set, slide, whistle) in [
+        ("normal", 200.0, 700.0),
+        ("soft", 150.0, 600.0),
+        ("drum", 100.0, 800.0),
+    ] {
+        insert(&format!("{set}-sliderslide"), synth_loop(slide, 0.13, 0.25));
+        insert(
+            &format!("{set}-sliderwhistle"),
+            synth_loop(whistle, 0.10, 0.06),
+        );
+    }
+
+    insert("nightcore-kick", synth_slidertick(150.0, 42.0, 0.13, 0.67));
+    insert("nightcore-clap", synth_drum_hitclap());
+    insert("nightcore-hat", synth_cymbal(0.055, 7500.0, 70.0, 0.23));
+    insert("nightcore-finish", synth_cymbal(0.43, 4800.0, 9.0, 0.42));
 
     map
 }
@@ -419,6 +436,27 @@ fn synth_slidertick(f_start: f32, f_end: f32, duration_s: f32, peak: f32) -> Vec
         *sample = phase.sin() * (-t * 95.0).exp();
     }
     apply_edge_fades(&mut out, 0.8, 4.0);
+    normalize_peak(&mut out, peak);
+    out
+}
+
+fn synth_loop(freq: f32, gain: f32, harmonic: f32) -> Vec<f32> {
+    // Frequencies are multiples of 10 Hz, so the 100 ms period joins cleanly.
+    (0..len_for_secs(0.1))
+        .map(|i| {
+            let phase = TAU * freq * i as f32 / SAMPLE_RATE as f32;
+            gain * (phase.sin() + harmonic * (3.0 * phase).sin())
+        })
+        .collect()
+}
+
+fn synth_cymbal(duration_s: f32, cutoff_hz: f32, decay: f32, peak: f32) -> Vec<f32> {
+    let mut rng = Rng::new(0x5EED);
+    let mut out: Vec<_> = (0..len_for_secs(duration_s))
+        .map(|i| rng.next_f32() * (-decay * i as f32 / SAMPLE_RATE as f32).exp())
+        .collect();
+    one_pole_highpass(&mut out, cutoff_hz);
+    apply_edge_fades(&mut out, 1.0, 14.0);
     normalize_peak(&mut out, peak);
     out
 }

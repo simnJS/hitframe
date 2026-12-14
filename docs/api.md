@@ -66,15 +66,30 @@ Codes: `bad_request`, `not_osu_standard`, `invalid_replay`, `replay_url_unsuppor
     "combo_colors": [],          // [[r,g,b], …] overrides skin + beatmap colours
     "playfield_scale": 1.0, "playfield_borders": false, "hud_scale": 1.0,
     "motion_blur": 1,            // 1 = off, 2..16 sub-frames blended per frame
-    "results_screen_s": 0        // seconds of results screen after the play
+    "results_screen_s": 0        // seconds to add for the results screen
   },
   "codec": "h264",            // h264 | hevc | av1
   "quality": "standard",      // low | standard | high
   "hardware_encoding": true,
   "music_volume": 0.6, "hitsound_volume": 0.6,
+  "audio": {
+    "master_volume": 1.0,              // gain on the combined mix (0..=1)
+    "use_beatmap_hitsounds": true,    // use map samples when available
+    "combo_break_sound": true,
+    "slider_slide_sounds": false,     // loop slide and whistle while tracking sliders
+    "spinner_sounds": true,           // rising spin sound and spinner bonuses
+    "nightcore_beats": true,          // add skin percussion when Nightcore is active
+    "keep_pitch_on_rate_change": true, // DT and HT; NC and DC always shift pitch
+    "audio_offset_ms": 0              // integer delay in video time (-200..=200)
+  },
   "skip_intro": true
 }
 ```
+
+Positive audio offsets delay music and gameplay sounds together. Negative
+offsets advance them. Missing skin sounds use the built-in samples. When
+results are enabled, music fades from the results transition to the end of
+the video or the end of the song, whichever comes first.
 
 Limits the server enforces: width×height ≤ 3840×2160 (even numbers), fps ∈
 {30, 60, 120, 144, 240}; anything else → `bad_request`.

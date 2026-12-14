@@ -680,6 +680,105 @@ fn sad_replay_audio_in_sync() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+#[ignore = "needs testdata/cache/757410.osz (./scripts/fetch-testdata.sh); slow"]
+fn sad_replay_custom_audio_delays_wav_onsets() {
+    let (mut job, dir) = sad_job("sad-audio-settings");
+    job.options.render.width = 320;
+    job.options.render.height = 180;
+    job.options.render.fps = 30;
+    job.options.render.results_screen_s = 3.0;
+    job.options.music_volume = 0.0;
+    job.options.audio.slider_slide_sounds = true;
+    job.options.audio.spinner_sounds = true;
+    job.options.audio.combo_break_sound = false;
+    job.options.audio.audio_offset_ms = 50;
+
+    let cancel = AtomicBool::new(false);
+    let (play, _) = osu_pipeline::prepare(&job, &mut |_| {}, &cancel).unwrap();
+    let video = VideoJob {
+        output: job.output.clone(),
+        thumbnail: job.thumbnail.clone(),
+        stream_dir: None,
+        work_dir: job.work_dir.clone(),
+        options: job.options.clone(),
+        map_time_range: None,
+        chunks: Some(1),
+    };
+    let captured = dir.join("delayed.wav");
+    let mut copied = false;
+    let summary = osu_pipeline::render_play(
+        &play,
+        &video,
+        &mut |progress| {
+            if progress.stage == Stage::Rendering && !copied {
+                std::fs::copy(job.work_dir.join("audio.wav"), &captured).unwrap();
+                copied = true;
+            }
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(copied);
+    let gameplay = osu_pipeline::Timeline::for_play(&play.sim, 30, job.options.skip_intro);
+    assert_eq!(summary.frames, gameplay.frames + 90);
+    check_video(&job.output, 320, 180, 30, summary.frames);
+
+    let reference = osu_pipeline::osu_encode::mix_audio(
+        &play.sim,
+        &play.skin,
+        &osu_pipeline::osu_encode::AudioOptions {
+            start_map_time: gameplay.start,
+            duration: summary.video_duration_s,
+            hitsound_volume: job.options.hitsound_volume,
+            settings: osu_pipeline::AudioSettings {
+                audio_offset_ms: 0,
+                ..job.options.audio
+            },
+            output: dir.join("reference.wav"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reference = decode_audio(&reference);
+    let delayed = decode_audio(&captured);
+    assert_eq!(reference.len(), delayed.len());
+    let shift = 2400; // 50 ms at 48 kHz
+    assert!(delayed[..shift].iter().all(|&x| x == 0.0));
+    assert_eq!(&reference[..reference.len() - shift], &delayed[shift..]);
+
+    let onsets = |samples: &[f32]| -> Vec<usize> {
+        let mut quiet_ms = 0;
+        samples
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(ms, frame)| {
+                let was_quiet = quiet_ms >= 20;
+                let loud = frame.iter().any(|sample| sample.abs() > 0.01);
+                quiet_ms = if loud { 0 } else { quiet_ms + 1 };
+                (was_quiet && loud).then_some(ms)
+            })
+            .collect()
+    };
+    let unshifted_onsets = onsets(&reference);
+    let delayed_onsets = onsets(&delayed);
+    assert!(unshifted_onsets.len() >= 10);
+    assert_eq!(
+        delayed_onsets,
+        unshifted_onsets
+            .iter()
+            .map(|ms| ms + 50)
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
+        "{} SAD! WAV onsets moved by exactly 50 ms",
+        delayed_onsets.len()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Every replay of testdata/replays whose beatmap set is in testdata/cache
 /// (mods, DT/HT clock rates, stable and lazer): renders, in sync.
 #[test]

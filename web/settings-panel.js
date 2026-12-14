@@ -24,6 +24,7 @@ import {
   applyPreset,
   defaultHud,
   defaultOptions,
+  formatAudioOffset,
   hexToRgb,
   resolutionIdFor,
   resolutionLabelFor,
@@ -71,6 +72,7 @@ export function createSettingsPanel(root, { getOptions, setOptions }) {
   const comboEmptyEl = qs('#combo-colors-empty');
   const comboAddBtn = qs('#combo-colors-add');
   const comboClearBtn = qs('#combo-colors-clear');
+  const audioToggles = root.querySelectorAll('[data-audio-option]');
   const motionBlurNoteEl = qs('#motion-blur-slow-note');
 
   function update(mutator) {
@@ -271,6 +273,9 @@ export function createSettingsPanel(root, { getOptions, setOptions }) {
     };
 
     const pct = (v) => Math.round(v * 100);
+    setRange('#opt-master-vol', pct(opts.audio.master_volume), '#val-master-vol', `${pct(opts.audio.master_volume)}%`);
+    setRange('#opt-audio-offset', opts.audio.audio_offset_ms, '#val-audio-offset',
+      t('options.audioOffsetMs', { ms: formatAudioOffset(opts.audio.audio_offset_ms) }));
     setRange('#opt-music-vol', pct(opts.music_volume), '#val-music-vol', `${pct(opts.music_volume)}%`);
     setRange('#opt-hitsound-vol', pct(opts.hitsound_volume), '#val-hitsound-vol', `${pct(opts.hitsound_volume)}%`);
     setRange('#opt-bg-dim', pct(r.background_dim), '#val-bg-dim', `${pct(r.background_dim)}%`);
@@ -286,6 +291,9 @@ export function createSettingsPanel(root, { getOptions, setOptions }) {
       const elNode = qs(sel);
       if (elNode) elNode.checked = Boolean(val);
     };
+    for (const input of audioToggles) {
+      input.checked = opts.audio[input.dataset.audioOption];
+    }
     setCheck('#opt-hw-encoding', opts.hardware_encoding);
     setCheck('#opt-undim-breaks', r.undim_in_breaks);
     setCheck('#opt-bg-parallax', r.background_parallax);
@@ -462,6 +470,8 @@ export function createSettingsPanel(root, { getOptions, setOptions }) {
     });
   };
 
+  bindPctRange('#opt-master-vol', (o, v) => { o.audio.master_volume = v; });
+  bindFloatRange('#opt-audio-offset', (o, v) => { o.audio.audio_offset_ms = v; });
   bindPctRange('#opt-music-vol', (o, v) => { o.music_volume = v; });
   bindPctRange('#opt-hitsound-vol', (o, v) => { o.hitsound_volume = v; });
   bindPctRange('#opt-bg-dim', (o, v) => { o.render.background_dim = v; });
@@ -479,6 +489,11 @@ export function createSettingsPanel(root, { getOptions, setOptions }) {
     });
   };
 
+  for (const input of audioToggles) {
+    input.addEventListener('change', () => {
+      update((opts) => { opts.audio[input.dataset.audioOption] = input.checked; });
+    });
+  }
   bindBool('#opt-hw-encoding', (o, v) => { o.hardware_encoding = v; });
   bindBool('#opt-undim-breaks', (o, v) => { o.render.undim_in_breaks = v; });
   bindBool('#opt-bg-parallax', (o, v) => { o.render.background_parallax = v; });

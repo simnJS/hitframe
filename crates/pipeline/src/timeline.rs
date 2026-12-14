@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 const INTRO_LEAD_S: f64 = 1.5;
 /// Video time kept after the last object ends (seconds).
 const OUTRO_S: f64 = 2.0;
+/// Video time from the play's end to the renderer's results transition.
+const RESULTS_DELAY_S: f64 = 1.0;
 
 /// The video's timeline: frame `i` shows map time `start + i / fps * 1000 * clock_rate`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -35,13 +37,25 @@ impl Timeline {
         } else {
             song_start
         };
-        let last = sim
-            .results
-            .iter()
-            .map(|r| r.judged_at)
-            .filter(|t| t.is_finite())
-            .fold(sim.last_object_time(), f64::max);
-        Self::between(start, last + OUTRO_S * 1000.0 * rate, fps, rate)
+        Self::between(
+            start,
+            last_play_time(sim) + OUTRO_S * 1000.0 * rate,
+            fps,
+            rate,
+        )
+    }
+
+    /// Append the results and return the start of the music fade, in video seconds.
+    pub(crate) fn with_results(
+        mut self,
+        sim: &Simulation,
+        results_screen_s: f32,
+    ) -> (Timeline, Option<f64>) {
+        let fade = (results_screen_s > 0.0).then(|| {
+            self.frames += (f64::from(results_screen_s) * f64::from(self.fps)).ceil() as u64;
+            (last_play_time(sim) - self.start) / self.clock_rate / 1000.0 + RESULTS_DELAY_S
+        });
+        (self, fade)
     }
 
     /// Map times `start..end` (ms).
@@ -75,6 +89,14 @@ impl Timeline {
     pub fn end(&self) -> f64 {
         self.map_time(self.frames)
     }
+}
+
+fn last_play_time(sim: &Simulation) -> f64 {
+    sim.results
+        .iter()
+        .map(|r| r.judged_at)
+        .filter(|t| t.is_finite())
+        .fold(sim.last_object_time(), f64::max)
 }
 
 pub(crate) fn clock_rate(sim: &Simulation) -> f64 {
@@ -147,5 +169,20 @@ mod tests {
         assert_eq!(t.map_time(60) - t.start, 1500.0);
         let video_s = (40_000.0 + 3000.0 - t.start) / 1.5 / 1000.0;
         assert_eq!(t.frames, (video_s * 60.0_f64).ceil() as u64);
+    }
+
+    #[test]
+    fn results_extend_the_play_in_video_seconds_and_start_the_music_fade() {
+        let mut s = sim(10_000.0, 40_000.0, 0.0, 1.5);
+        s.results.last_mut().unwrap().judged_at = 40_150.0;
+        let play = Timeline::for_play(&s, 60, true);
+        assert_eq!(play.with_results(&s, 0.0), (play, None));
+
+        let (video, fade) = play.with_results(&s, 3.5);
+        assert_eq!(video.start, play.start);
+        assert_eq!(video.frames, play.frames + 210);
+        assert!((video.duration_s() - play.duration_s() - 3.5).abs() < 1e-9);
+        assert!((video.end() - play.end() - 5_250.0).abs() < 1e-9);
+        assert_eq!(fade, Some((40_150.0 - play.start) / 1500.0 + 1.0));
     }
 }

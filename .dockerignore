@@ -1,0 +1,8 @@
+target/
+data/
+testdata/
+research/
+third_party/**/target/
+.git/
+**/*.mp4
+**/node_modules/

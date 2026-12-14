@@ -64,6 +64,30 @@ const MOD_ICONS: &[(&str, &str)] = &[
     ("FI", "fadein"),
 ];
 
+/// Cursor behaviour flags of the skin the cursor comes from.
+#[derive(Debug, Clone, Copy)]
+pub struct CursorIni {
+    pub centre: bool,
+    pub expand: bool,
+    pub rotate: bool,
+    pub trail_rotate: bool,
+}
+
+impl CursorIni {
+    fn of(ini: &SkinIni) -> CursorIni {
+        CursorIni {
+            centre: ini.cursor_centre,
+            expand: ini.cursor_expand,
+            rotate: ini.cursor_rotate,
+            trail_rotate: ini.cursor_trail_rotate,
+        }
+    }
+}
+
+/// Grade letters of the results screen (`ranking-*`), in [`osu_sim::Grade`]
+/// order: XH, X, SH, S, A, B, C, D.
+pub const GRADE_ELEMENTS: [&str; 8] = ["xh", "x", "sh", "s", "a", "b", "c", "d"];
+
 pub struct Assets {
     pub ini: SkinIni,
     pub hitcircle: Option<Tex>,
@@ -87,6 +111,12 @@ pub struct Assets {
     pub cursor: Option<Tex>,
     pub cursor_middle: Option<Tex>,
     pub cursor_trail: Option<Tex>,
+    /// Flags of the skin providing the cursor.
+    pub cursor_ini: CursorIni,
+    /// Hit lighting glow.
+    pub lighting: Option<Tex>,
+    /// `ranking-*` grade letters, see [`GRADE_ELEMENTS`].
+    pub grades: [Option<Tex>; 8],
     pub spinner_glow: Option<Tex>,
     pub spinner_bottom: Option<Tex>,
     pub spinner_top: Option<Tex>,
@@ -137,7 +167,11 @@ impl Assets {
         atlas: &mut AtlasBuilder,
         hud_scale: f32,
         extra_chars: &str,
+        builtin_cursor: bool,
     ) -> Assets {
+        // The built-in skin's cursor instead of the skin's, when asked.
+        let builtin = builtin_cursor.then(Skin::builtin_arc);
+        let cursor_skin: &Skin = builtin.as_deref().unwrap_or(skin);
         let mut one = |name: &str| {
             skin.texture(name)
                 .and_then(|t| atlas.add_shared(&t.image, t.scale))
@@ -150,9 +184,8 @@ impl Assets {
         let slider_tick = one("sliderscorepoint");
         let slider_ball_nd = one("sliderb-nd");
         let slider_ball_spec = one("sliderb-spec");
-        let cursor = one("cursor");
-        let cursor_middle = one("cursormiddle");
-        let cursor_trail = one("cursortrail");
+        let lighting = one("lighting");
+        let grades = GRADE_ELEMENTS.map(|g| one(&format!("ranking-{g}")));
         let spinner_glow = one("spinner-glow");
         let spinner_bottom = one("spinner-bottom");
         let spinner_top = one("spinner-top");
@@ -178,6 +211,16 @@ impl Assets {
                 mod_icons.insert(acronym.to_string(), t);
             }
         }
+
+        let mut cursor_one = |name: &str| {
+            cursor_skin
+                .texture(name)
+                .and_then(|t| atlas.add_shared(&t.image, t.scale))
+        };
+        let cursor = cursor_one("cursor");
+        let cursor_middle = cursor_one("cursormiddle");
+        let cursor_trail = cursor_one("cursortrail");
+        let cursor_ini = CursorIni::of(&cursor_skin.ini);
 
         let mut anim = |name: &str, dash: bool| Anim {
             frames: skin
@@ -243,6 +286,9 @@ impl Assets {
             cursor,
             cursor_middle,
             cursor_trail,
+            cursor_ini,
+            lighting,
+            grades,
             spinner_glow,
             spinner_bottom,
             spinner_top,

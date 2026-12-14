@@ -136,6 +136,18 @@ fn sad_depression_lazer() {
     assert_eq!(f.slider_ticks_hit, 1);
     assert_eq!(f.score, 162513);
     assert_eq!(sim.grade, Grade::C);
+    // Timing: one red line at 75 BPM, no kiai.
+    assert_eq!(sim.info.timing_points.len(), 1);
+    assert_eq!(sim.info.timing_points[0].beat_length, 800.0);
+    assert!(sim.info.kiai.is_empty());
+    // Strains cover the play in 400 ms sections (no rate mod).
+    let g = &sim.info.strains;
+    assert_eq!(g.section, 400.0);
+    assert!(g.start <= sim.objects[1].start_time);
+    let covered = g.start + g.section * g.peaks.len() as f64;
+    assert!((covered - sim.last_object_time()).abs() <= 2.0 * g.section);
+    assert!(g.peaks.iter().all(|p| p.is_finite() && *p >= 0.0));
+    assert!(g.peaks.iter().any(|p| *p > 0.0));
     check_invariants(&sim);
 }
 

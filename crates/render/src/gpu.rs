@@ -12,6 +12,8 @@ use crate::frame::{BodySegment, DrawOp, FrameBuilder, SpriteInstance};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Motion blur accumulation target.
+const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Vertices per body segment instance: tent (12) + cone (3 x 48).
 const BODY_VERTICES: u32 = 12 + 3 * 48;
 /// Frames in flight between submission and hand-off to the sink.
@@ -48,6 +50,8 @@ pub struct Gpu {
     body_depth_pipeline: wgpu::RenderPipeline,
     body_color_pipeline: wgpu::RenderPipeline,
     reset_pipeline: wgpu::RenderPipeline,
+    /// Motion blur (more than one sub-frame per frame).
+    accum: Option<Accum>,
     atlas_bind_group: wgpu::BindGroup,
     background_bind_group: wgpu::BindGroup,
     sprite_buffer: wgpu::Buffer,
@@ -63,6 +67,14 @@ pub struct Gpu {
     image_staging: Option<wgpu::Buffer>,
 }
 
+/// Motion blur: sub-frames are added, weighted, into a float target that
+/// the packing pass then reads.
+struct Accum {
+    view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Textures uploaded once.
 pub struct Textures<'a> {
     /// `levels[mip][layer]`, premultiplied, all layers the same size.
@@ -76,6 +88,7 @@ impl Gpu {
         width: u32,
         height: u32,
         format: FrameFormat,
+        subframes: u32,
         textures: Textures,
     ) -> anyhow::Result<Gpu> {
         if width == 0 || height == 0 {
@@ -422,7 +435,116 @@ impl Gpu {
             cache: None,
         });
 
-        // Packing pass.
+        let accum = (subframes > 1).then(|| {
+            let view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("motion-blur"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: ACCUM_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+                })
+                .create_view(&Default::default());
+            let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/accum.wgsl"));
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("motion-blur"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let mut params = [0u8; 16];
+            params[0..4].copy_from_slice(&(1.0 / subframes as f32).to_le_bytes());
+            let params = create_buffer_init(
+                &device,
+                &queue,
+                "motion-blur-weight",
+                &params,
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("motion-blur"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&resolved_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: params.as_entire_binding(),
+                    },
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("motion-blur"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("motion-blur"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ACCUM_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: add,
+                            alpha: add,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            Accum {
+                view,
+                pipeline,
+                bind_group,
+            }
+        });
+
+        // Packing pass (reads the accumulation target under motion blur).
         let format = match format {
             FrameFormat::Yuv420p if width.is_multiple_of(2) && height.is_multiple_of(2) => {
                 FrameFormat::Yuv420p
@@ -494,7 +616,9 @@ impl Gpu {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&resolved_view),
+                        resource: wgpu::BindingResource::TextureView(
+                            accum.as_ref().map_or(&resolved_view, |a| &a.view),
+                        ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -567,6 +691,7 @@ impl Gpu {
             body_depth_pipeline,
             body_color_pipeline,
             reset_pipeline,
+            accum,
             atlas_bind_group,
             background_bind_group,
             sprite_buffer,
@@ -587,109 +712,162 @@ impl Gpu {
         self.format
     }
 
-    /// Upload the frame's instances and record its render pass.
-    fn encode_render(&mut self, frame: &FrameBuilder) -> wgpu::CommandEncoder {
-        let sprite_bytes: &[u8] = bytemuck::cast_slice(&frame.sprites);
-        let segment_bytes: &[u8] = bytemuck::cast_slice(&frame.segments);
-        if sprite_bytes.len() as u64 > self.sprite_buffer.size() {
+    /// Upload the instances of an output frame's sub-frames (one, or more
+    /// under motion blur) and record their render passes; sub-frames are
+    /// accumulated when there are several.
+    fn encode_render(&mut self, frames: &[FrameBuilder]) -> wgpu::CommandEncoder {
+        let sprite_size = std::mem::size_of::<SpriteInstance>();
+        let segment_size = std::mem::size_of::<BodySegment>();
+        let sprites: usize = frames.iter().map(|f| f.sprites.len()).sum();
+        let segments: usize = frames.iter().map(|f| f.segments.len()).sum();
+        if (sprites * sprite_size) as u64 > self.sprite_buffer.size() {
             self.sprite_buffer = instance_buffer(
                 &self.device,
                 "sprites",
-                sprite_bytes.len().next_power_of_two(),
+                (sprites * sprite_size).next_power_of_two(),
             );
         }
-        if segment_bytes.len() as u64 > self.segment_buffer.size() {
+        if (segments * segment_size) as u64 > self.segment_buffer.size() {
             self.segment_buffer = instance_buffer(
                 &self.device,
                 "segments",
-                segment_bytes.len().next_power_of_two(),
+                (segments * segment_size).next_power_of_two(),
             );
         }
-        if !sprite_bytes.is_empty() {
-            self.queue
-                .write_buffer(&self.sprite_buffer, 0, sprite_bytes);
-        }
-        if !segment_bytes.is_empty() {
-            self.queue
-                .write_buffer(&self.segment_buffer, 0, segment_bytes);
+        // Each sub-frame's instances go after the previous one's (all writes
+        // land before the passes run, so they must not overlap).
+        let (mut sprite_at, mut segment_at) = (0u64, 0u64);
+        let mut offsets = [(0u64, 0u64); crate::RenderSettings::MAX_MOTION_BLUR as usize];
+        for (frame, offset) in frames.iter().zip(offsets.iter_mut()) {
+            *offset = (sprite_at, segment_at);
+            let sprite_bytes: &[u8] = bytemuck::cast_slice(&frame.sprites);
+            let segment_bytes: &[u8] = bytemuck::cast_slice(&frame.segments);
+            if !sprite_bytes.is_empty() {
+                self.queue
+                    .write_buffer(&self.sprite_buffer, sprite_at, sprite_bytes);
+            }
+            if !segment_bytes.is_empty() {
+                self.queue
+                    .write_buffer(&self.segment_buffer, segment_at, segment_bytes);
+            }
+            sprite_at += sprite_bytes.len() as u64;
+            segment_at += segment_bytes.len() as u64;
         }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let (view, resolve_target, store) = match &self.msaa_view {
-                Some(msaa) => (msaa, Some(&self.resolved_view), wgpu::StoreOp::Discard),
-                None => (&self.resolved_view, None, wgpu::StoreOp::Store),
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("frame"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            // 0 = sprites, 1 = bodies, 2 = reset.
-            let mut current: Option<u8> = None;
-            for op in &frame.ops {
-                match op {
-                    DrawOp::Sprites { range, background } => {
-                        if current != Some(0) {
-                            pass.set_pipeline(&self.sprite_pipeline);
-                            pass.set_vertex_buffer(0, self.sprite_buffer.slice(..));
-                            current = Some(0);
-                        }
-                        pass.set_bind_group(
-                            0,
-                            if *background {
-                                &self.background_bind_group
+        for (k, frame) in frames.iter().enumerate() {
+            let (sprite_at, segment_at) = offsets[k];
+            self.encode_pass(&mut encoder, frame, sprite_at, segment_at);
+            if let Some(accum) = &self.accum {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("motion-blur"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &accum.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if k == 0 {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
                             } else {
-                                &self.atlas_bind_group
+                                wgpu::LoadOp::Load
                             },
-                            &[],
-                        );
-                        pass.draw(0..6, range.clone());
-                    }
-                    DrawOp::Body { range, stencil } => {
-                        pass.set_bind_group(0, &self.atlas_bind_group, &[]);
-                        pass.set_vertex_buffer(0, self.segment_buffer.slice(..));
-                        pass.set_stencil_reference(*stencil);
-                        pass.set_pipeline(&self.body_depth_pipeline);
-                        pass.draw(0..BODY_VERTICES, range.clone());
-                        pass.set_pipeline(&self.body_color_pipeline);
-                        pass.draw(0..BODY_VERTICES, range.clone());
-                        current = Some(1);
-                    }
-                    DrawOp::ResetDepth => {
-                        pass.set_bind_group(0, &self.atlas_bind_group, &[]);
-                        pass.set_stencil_reference(0);
-                        pass.set_pipeline(&self.reset_pipeline);
-                        pass.draw(0..3, 0..1);
-                        current = Some(2);
-                    }
-                }
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&accum.pipeline);
+                pass.set_bind_group(0, &accum.bind_group, &[]);
+                pass.draw(0..3, 0..1);
             }
         }
         encoder
+    }
+
+    /// Record the render pass of one (sub-)frame whose instances start at
+    /// the given byte offsets.
+    fn encode_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &FrameBuilder,
+        sprite_at: u64,
+        segment_at: u64,
+    ) {
+        let (view, resolve_target, store) = match &self.msaa_view {
+            Some(msaa) => (msaa, Some(&self.resolved_view), wgpu::StoreOp::Discard),
+            None => (&self.resolved_view, None, wgpu::StoreOp::Store),
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frame"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        // 0 = sprites, 1 = bodies, 2 = reset.
+        let mut current: Option<u8> = None;
+        for op in &frame.ops {
+            match op {
+                DrawOp::Sprites { range, background } => {
+                    if current != Some(0) {
+                        pass.set_pipeline(&self.sprite_pipeline);
+                        pass.set_vertex_buffer(0, self.sprite_buffer.slice(sprite_at..));
+                        current = Some(0);
+                    }
+                    pass.set_bind_group(
+                        0,
+                        if *background {
+                            &self.background_bind_group
+                        } else {
+                            &self.atlas_bind_group
+                        },
+                        &[],
+                    );
+                    pass.draw(0..6, range.clone());
+                }
+                DrawOp::Body { range, stencil } => {
+                    pass.set_bind_group(0, &self.atlas_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.segment_buffer.slice(segment_at..));
+                    pass.set_stencil_reference(*stencil);
+                    pass.set_pipeline(&self.body_depth_pipeline);
+                    pass.draw(0..BODY_VERTICES, range.clone());
+                    pass.set_pipeline(&self.body_color_pipeline);
+                    pass.draw(0..BODY_VERTICES, range.clone());
+                    current = Some(1);
+                }
+                DrawOp::ResetDepth => {
+                    pass.set_bind_group(0, &self.atlas_bind_group, &[]);
+                    pass.set_stencil_reference(0);
+                    pass.set_pipeline(&self.reset_pipeline);
+                    pass.draw(0..3, 0..1);
+                    current = Some(2);
+                }
+            }
+        }
     }
 
     fn encode_convert(&self, encoder: &mut wgpu::CommandEncoder, format: FrameFormat) {
@@ -720,7 +898,7 @@ impl Gpu {
     /// sink in submission order.
     pub fn submit(
         &mut self,
-        frame: &FrameBuilder,
+        frame: &[FrameBuilder],
         sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let slot = self.ring_next;
@@ -794,7 +972,7 @@ impl Gpu {
     }
 
     /// Render a frame and read it back as an RGBA image (synchronous).
-    pub fn render_image(&mut self, frame: &FrameBuilder) -> anyhow::Result<RgbaImage> {
+    pub fn render_image(&mut self, frame: &[FrameBuilder]) -> anyhow::Result<RgbaImage> {
         let bytes = padded_bytes(FrameFormat::Rgba, self.width, self.height);
         if self.image_staging.is_none() {
             self.image_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {

@@ -1,5 +1,5 @@
-// Instanced sprites: textured quads from the atlas, rounded rectangles, pies
-// and the flashlight mask. Output is premultiplied alpha; additive sprites
+// Instanced sprites: textured quads from the atlas, rounded rectangles, pies,
+// soft glows and the flashlight mask. Output is premultiplied alpha; additive sprites
 // write alpha 0 so the same blend state (One, OneMinusSrcAlpha) adds them.
 
 struct Globals {
@@ -100,6 +100,11 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
         case 3u: {
             let d = distance(v.pos.xy, v.params.xy);
             let a = v.color.a * smoothstep(v.params.z - v.params.w, v.params.z, d);
+            c = vec4<f32>(v.color.rgb * a, a);
+        }
+        case 4u: {
+            let d = clamp(length(v.local / v.half_size), 0.0, 1.0);
+            let a = v.color.a * (1.0 - d) * (1.0 - d);
             c = vec4<f32>(v.color.rgb * a, a);
         }
         default: {

@@ -1,6 +1,7 @@
-//! HUD in the 768-unit-high skin space: HP bar, score, accuracy, progress
-//! pie, combo, key overlay, hit error meter, pp, judgment counts, mods and
-//! play info.
+//! HUD in the 768-unit-high skin space (taller or shorter with the HUD size
+//! setting): HP bar, score, accuracy, progress pie, combo, key overlay, hit
+//! error meter and unstable rate, pp, judgment counts, mods, play info,
+//! strain graph and aim error meter.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -10,14 +11,16 @@ use super::{Scene, WHITE, clamp01, ease_out, rgb, rgba};
 use crate::assets::{TEXT_LARGE, TEXT_MEDIUM, TEXT_SMALL};
 use crate::frame::FrameBuilder;
 
-const COLOR_300: [f32; 3] = [50.0 / 255.0, 188.0 / 255.0, 231.0 / 255.0];
-const COLOR_100: [f32; 3] = [87.0 / 255.0, 227.0 / 255.0, 19.0 / 255.0];
-const COLOR_50: [f32; 3] = [218.0 / 255.0, 174.0 / 255.0, 70.0 / 255.0];
-const COLOR_MISS: [f32; 3] = [1.0, 0.25, 0.25];
+pub(super) const COLOR_300: [f32; 3] = [50.0 / 255.0, 188.0 / 255.0, 231.0 / 255.0];
+pub(super) const COLOR_100: [f32; 3] = [87.0 / 255.0, 227.0 / 255.0, 19.0 / 255.0];
+pub(super) const COLOR_50: [f32; 3] = [218.0 / 255.0, 174.0 / 255.0, 70.0 / 255.0];
+pub(super) const COLOR_MISS: [f32; 3] = [1.0, 0.25, 0.25];
 const KEY_COLOR: [f32; 3] = [1.0, 222.0 / 255.0, 0.0];
 const MOUSE_COLOR: [f32; 3] = [248.0 / 255.0, 0.0, 158.0 / 255.0];
 /// How long hit error ticks stay visible (ms).
 const TICK_LIFETIME: f64 = 4000.0;
+/// Hit error meter: HUD units per ms of error.
+const HIT_ERROR_UNIT: f32 = 0.8;
 
 impl Scene {
     /// HUD units -> screen px.
@@ -62,7 +65,10 @@ impl Scene {
     }
 
     pub(super) fn draw_hud(&self, t: f64, fb: &mut FrameBuilder) {
-        let hud = self.settings.hud.clone();
+        let hud = &self.settings.hud;
+        if hud.strain_graph {
+            self.draw_strain_graph(t, fb, hud.progress);
+        }
         if hud.hp_bar {
             self.draw_hp_bar(t, fb);
         }
@@ -105,6 +111,176 @@ impl Scene {
         }
         if hud.hit_error_meter {
             self.draw_hit_error_meter(t, fb);
+        }
+        if hud.unstable_rate {
+            self.draw_unstable_rate(t, fb);
+        }
+        if hud.aim_error_meter {
+            self.draw_aim_error_meter(t, fb);
+        }
+    }
+
+    /// Opacity of the meters at the bottom: in while objects come, out after
+    /// the last one.
+    fn meter_alpha(&self, t: f64) -> f32 {
+        let d = &self.sim.difficulty;
+        let first = self.sim.first_object_time();
+        let last = self.sim.last_object_time();
+        clamp01((t - (first - d.preempt)) / 500.0) * (1.0 - clamp01((t - last - 1500.0) / 500.0))
+    }
+
+    /// Unstable rate so far, right of the hit error meter.
+    fn draw_unstable_rate(&self, t: f64, fb: &mut FrameBuilder) {
+        let alpha = self.meter_alpha(t);
+        if alpha <= 0.0 {
+            return;
+        }
+        let n = self.hit_ticks.partition_point(|h| h.time <= t);
+        let ur = if n == 0 {
+            0.0
+        } else {
+            self.unstable_rate[n - 1]
+        };
+        let d = &self.sim.difficulty;
+        let x = self.layout.hud_width / 2.0 + d.window_50 as f32 * HIT_ERROR_UNIT + 12.0;
+        let y = self.layout.hud_height - 14.0;
+        let f = &self.assets.text.bold_small;
+        f.draw(
+            fb,
+            &format!("{ur:.2} UR"),
+            self.hud(x, y),
+            Vec2::new(0.0, 0.5),
+            TEXT_SMALL * self.layout.hud_scale,
+            rgba(WHITE, 0.95 * alpha),
+            true,
+        );
+    }
+
+    /// Filled strain graph along the bottom edge, brighter where the play
+    /// has been, with a thin progress bar on top when `progress`.
+    fn draw_strain_graph(&self, t: f64, fb: &mut FrameBuilder, progress: bool) {
+        let cols = &self.strain_columns;
+        if cols.is_empty() {
+            return;
+        }
+        let first = self.sim.first_object_time();
+        let last = self.sim.last_object_time();
+        let k = clamp01((t - first) / (last - first).max(1.0));
+        let (w, bottom) = (self.layout.hud_width, self.layout.hud_height);
+        let height = 46.0;
+        let step = w / cols.len() as f32;
+        let played = k * w;
+        for (i, c) in cols.iter().enumerate() {
+            let (x0, x1) = (i as f32 * step, (i + 1) as f32 * step);
+            let top = bottom - height * c.max(0.02);
+            if x1 <= played {
+                fb.rect(
+                    self.hud(x0, top),
+                    self.hud(x1, bottom),
+                    0.0,
+                    rgba(WHITE, 0.3),
+                );
+            } else if x0 >= played {
+                fb.rect(
+                    self.hud(x0, top),
+                    self.hud(x1, bottom),
+                    0.0,
+                    rgba(WHITE, 0.12),
+                );
+            } else {
+                fb.rect(
+                    self.hud(x0, top),
+                    self.hud(played, bottom),
+                    0.0,
+                    rgba(WHITE, 0.3),
+                );
+                fb.rect(
+                    self.hud(played, top),
+                    self.hud(x1, bottom),
+                    0.0,
+                    rgba(WHITE, 0.12),
+                );
+            }
+        }
+        if progress {
+            fb.rect(
+                self.hud(0.0, bottom - 3.0),
+                self.hud(played, bottom),
+                0.0,
+                rgba(WHITE, 0.85),
+            );
+        }
+    }
+
+    /// Where recent hits landed relative to the circle centres: dots in a
+    /// circle of one radius, bottom right.
+    fn draw_aim_error_meter(&self, t: f64, fb: &mut FrameBuilder) {
+        let alpha = self.meter_alpha(t);
+        if alpha <= 0.0 {
+            return;
+        }
+        let hs = self.layout.hud_scale;
+        let r = 44.0;
+        let c = self.hud(
+            self.layout.hud_width - r - 16.0,
+            self.layout.hud_height - r - 40.0,
+        );
+        fb.pie(c, (r + 6.0) * hs, 0.0, 1.0, [0.0, 0.0, 0.0, 0.45 * alpha]);
+        fb.pie(c, r * hs, (r - 1.5) * hs, 1.0, rgba(WHITE, 0.6 * alpha));
+        fb.pie(
+            c,
+            r * 0.5 * hs,
+            (r * 0.5 - 1.0) * hs,
+            1.0,
+            rgba(WHITE, 0.3 * alpha),
+        );
+        fb.rect(
+            c - Vec2::new(r, 0.5) * hs,
+            c + Vec2::new(r, 0.5) * hs,
+            0.0,
+            rgba(WHITE, 0.3 * alpha),
+        );
+        fb.rect(
+            c - Vec2::new(0.5, r) * hs,
+            c + Vec2::new(0.5, r) * hs,
+            0.0,
+            rgba(WHITE, 0.3 * alpha),
+        );
+        let lo = self
+            .aim_hits
+            .partition_point(|h| h.time < t - TICK_LIFETIME);
+        let hi = self.aim_hits.partition_point(|h| h.time <= t);
+        let mut sum = Vec2::ZERO;
+        for h in &self.aim_hits[lo..hi] {
+            let age = t - h.time;
+            let a = (1.0 - clamp01(age / TICK_LIFETIME)) * 0.9 * alpha;
+            let color = match h.judgment {
+                osu_sim::Judgment::Great => COLOR_300,
+                osu_sim::Judgment::Ok => COLOR_100,
+                osu_sim::Judgment::Meh => COLOR_50,
+                osu_sim::Judgment::Miss => COLOR_MISS,
+            };
+            let p = c + h.offset.clamp_length_max(1.15) * r * hs;
+            fb.pie(p, 2.2 * hs, 0.0, 1.0, rgba(color, a));
+            sum += h.offset;
+        }
+        let n = hi - lo;
+        if n > 0 {
+            // Average of the recent hits: a small white cross.
+            let p = c + (sum / n as f32).clamp_length_max(1.15) * r * hs;
+            let (l, w) = (5.0 * hs, 0.9 * hs);
+            fb.rect(
+                p - Vec2::new(l, w),
+                p + Vec2::new(l, w),
+                0.0,
+                rgba(WHITE, alpha),
+            );
+            fb.rect(
+                p - Vec2::new(w, l),
+                p + Vec2::new(w, l),
+                0.0,
+                rgba(WHITE, alpha),
+            );
         }
     }
 
@@ -376,7 +552,7 @@ impl Scene {
             }
         };
         let font = &self.assets.combo_font;
-        let pos = self.hud(6.0, 768.0 - 4.0);
+        let pos = self.hud(6.0, self.layout.hud_height - 4.0);
         let base = 1.28;
         let text = format!("{shown}x");
         let small_pop = 1.0 + 0.1 * (1.0 - clamp01((t - shown_changed) / 100.0));
@@ -441,7 +617,7 @@ impl Scene {
             .input_background
             .map(|b| (b.size.x * 1.05, b.size.y))
             .unwrap_or((200.0, 48.0));
-        let top = 768.0 * 0.5 - len / 2.0 - 20.0;
+        let top = self.layout.hud_height * 0.5 - len / 2.0 - 20.0;
         let x = right - thick / 2.0;
         if let Some(bg) = a.input_background {
             fb.sprite(
@@ -569,17 +745,14 @@ impl Scene {
 
     fn draw_hit_error_meter(&self, t: f64, fb: &mut FrameBuilder) {
         let d = &self.sim.difficulty;
-        let first = self.sim.first_object_time();
-        let last = self.sim.last_object_time();
-        let alpha = clamp01((t - (first - d.preempt)) / 500.0)
-            * (1.0 - clamp01((t - last - 1500.0) / 500.0));
+        let alpha = self.meter_alpha(t);
         if alpha <= 0.0 {
             return;
         }
         let hs = self.layout.hud_scale;
-        let unit = 0.8; // HUD units per ms
+        let unit = HIT_ERROR_UNIT;
         let cx = self.layout.hud_width / 2.0;
-        let cy = 768.0 - 14.0;
+        let cy = self.layout.hud_height - 14.0;
         let bar = |fb: &mut FrameBuilder, window: f64, color: [f32; 3], h: f32| {
             let half = window as f32 * unit;
             fb.rect(

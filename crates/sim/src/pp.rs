@@ -7,7 +7,7 @@ use rosu_pp::{Beatmap, Difficulty, GameMods};
 use serde::de::DeserializeSeed;
 
 use crate::mods::ModSet;
-use crate::{Judgment, Stats};
+use crate::{Judgment, Stats, StrainGraph};
 
 /// Most points in the pp timeline (one per object on shorter maps).
 const MAX_POINTS: usize = 600;
@@ -30,6 +30,36 @@ pub(crate) struct PpResult {
     pub max_combo: u32,
     pub timeline: Vec<(f64, f64)>,
     pub final_pp: f64,
+    pub strains: StrainGraph,
+}
+
+/// rosu-pp's strain peaks (aim + speed) placed in map time. The first
+/// section ends at the first multiple of the section length (real time) at
+/// or after the second object, which is where rosu-pp starts counting.
+fn strain_graph(
+    diff: &Difficulty,
+    map: &Beatmap,
+    second_object: Option<f64>,
+    clock_rate: f64,
+) -> StrainGraph {
+    let rosu_pp::any::Strains::Osu(s) = diff.strains(map) else {
+        return StrainGraph::default();
+    };
+    let Some(second) = second_object else {
+        return StrainGraph::default();
+    };
+    let clock = if clock_rate > 0.0 { clock_rate } else { 1.0 };
+    let len = rosu_pp::osu::OsuStrains::SECTION_LEN;
+    let first_end = (second / clock / len).ceil() * len;
+    let n = s.aim.len().max(s.speed.len());
+    let peaks = (0..n)
+        .map(|i| s.aim.get(i).copied().unwrap_or(0.0) + s.speed.get(i).copied().unwrap_or(0.0))
+        .collect();
+    StrainGraph {
+        start: (first_end - len) * clock,
+        section: len * clock,
+        peaks,
+    }
 }
 
 fn game_mods(mods: &ModSet) -> GameMods {
@@ -82,6 +112,7 @@ pub(crate) fn compute(
     objects: &[ObjPp],
     stats: &[(f64, Stats)],
     legacy_score: bool,
+    second_object: Option<f64>,
 ) -> anyhow::Result<PpResult> {
     let map = Beatmap::from_bytes(osu_file).context("rosu-pp could not parse the beatmap")?;
     let diff = difficulty(mods);
@@ -137,10 +168,12 @@ pub(crate) fn compute(
             (attrs.stars(), attrs.max_combo(), 0.0)
         }
     };
+    let strains = strain_graph(&diff, &map, second_object, mods.clock_rate);
     Ok(PpResult {
         stars,
         max_combo,
         timeline,
         final_pp,
+        strains,
     })
 }

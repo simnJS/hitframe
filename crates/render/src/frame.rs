@@ -18,6 +18,9 @@ pub const KIND_PIE: u32 = 2;
 /// Full-screen flashlight mask: `params.xy` = centre (px), `params.z` =
 /// radius (px), `params.w` = soft edge width (px).
 pub const KIND_FLASHLIGHT: u32 = 3;
+/// Soft radial glow filling the quad's inscribed circle (alpha falls off
+/// quadratically to 0 at the edge).
+pub const KIND_GLOW: u32 = 4;
 
 pub const FLAG_ADDITIVE: u32 = 1;
 
@@ -212,6 +215,50 @@ impl FrameBuilder {
             rotation: 0.0,
             layer: 0,
             kind: KIND_PIE,
+            flags: 0,
+        });
+    }
+
+    /// Rectangle of half size `half` centred at `center`, turned clockwise by
+    /// `rotation` radians.
+    pub fn rotated_rect(
+        &mut self,
+        center: Vec2,
+        half: Vec2,
+        rotation: f32,
+        radius: f32,
+        color: [f32; 4],
+    ) {
+        if color[3] <= 0.0 {
+            return;
+        }
+        self.sprites.push(SpriteInstance {
+            center: center.into(),
+            half: half.into(),
+            uv: [0.0; 4],
+            color,
+            params: [radius, 0.0, 0.0, 0.0],
+            rotation,
+            layer: 0,
+            kind: KIND_RECT,
+            flags: 0,
+        });
+    }
+
+    /// Soft glow disc of radius `r` (screen px).
+    pub fn glow(&mut self, center: Vec2, r: f32, color: [f32; 4]) {
+        if color[3] <= 0.0 || r <= 0.0 {
+            return;
+        }
+        self.sprites.push(SpriteInstance {
+            center: center.into(),
+            half: [r, r],
+            uv: [0.0; 4],
+            color,
+            params: [0.0; 4],
+            rotation: 0.0,
+            layer: 0,
+            kind: KIND_GLOW,
             flags: 0,
         });
     }

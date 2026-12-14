@@ -1,0 +1,55 @@
+[workspace]
+
+[package]
+name = "osu-wasm-player"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Prototype browser osu!standard replay player (Rust sim + skin + wgpu in WASM/WebGPU/WebGL2)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Default enables both WebGPU and WebGL2 fallback.
+# Build with `--no-default-features --features webgpu` for WebGPU-only (much smaller .wasm),
+# or `--no-default-features` to measure sim+skin-only .wasm size.
+default = ["webgpu", "webgl"]
+webgpu = ["dep:wgpu", "wgpu/webgpu", "dep:bytemuck", "dep:wasm-bindgen-futures"]
+webgl = ["dep:wgpu", "wgpu/webgl", "dep:bytemuck", "dep:wasm-bindgen-futures"]
+
+[dependencies]
+osr = { path = "../../crates/osr" }
+osu-sim = { path = "../../crates/sim" }
+osu-skin = { path = "../../crates/skin" }
+
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+console_error_panic_hook = "0.1"
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+js-sys = "0.3"
+md5 = "0.8"
+rosu-map = "0.2"
+rosu-pp = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = { version = "0.4", optional = true }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "HtmlCanvasElement",
+    "Performance",
+    "Window",
+    "console",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

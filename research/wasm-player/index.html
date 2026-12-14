@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>osu! Instant Browser Replay Player (WASM + wgpu Prototype)</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <strong>osu-replay</strong>
+      <span class="tag">WASM + wgpu Prototype</span>
+    </div>
+    <div class="meta-strip" id="meta-strip">Loading replay &amp; beatmap…</div>
+    <div class="backend-badge" id="backend-badge">—</div>
+  </header>
+
+  <main class="layout">
+    <section class="stage-wrap">
+      <div class="stage" id="stage">
+        <canvas id="canvas" width="1280" height="720"></canvas>
+
+        <!-- Minimal DOM HUD synced from Simulation::stats_at / pp_at / cursor_at -->
+        <div class="hud" id="hud">
+          <div class="hud-top">
+            <div class="hp-wrap">
+              <div class="hp-bar"><div class="hp-fill" id="hud-hp"></div></div>
+            </div>
+            <div class="hud-score-block">
+              <div class="hud-score mono" id="hud-score">00000000</div>
+              <div class="hud-acc mono" id="hud-acc">100.00%</div>
+            </div>
+          </div>
+
+          <div class="hud-right">
+            <div class="key-overlay" id="key-overlay">
+              <div class="key-box" id="key-k1">K1</div>
+              <div class="key-box" id="key-k2">K2</div>
+              <div class="key-box" id="key-m1">M1</div>
+              <div class="key-box" id="key-m2">M2</div>
+            </div>
+            <div class="hud-pp mono" id="hud-pp">0 pp</div>
+            <div class="hud-judgments mono">
+              <span class="j300" id="hud-300">0</span>
+              <span class="j100" id="hud-100">0</span>
+              <span class="j50" id="hud-50">0</span>
+              <span class="j0" id="hud-miss">0</span>
+            </div>
+          </div>
+
+          <div class="hud-bottom">
+            <div class="hud-combo mono" id="hud-combo">0x</div>
+          </div>
+        </div>
+
+        <div class="overlay-msg" id="overlay-msg">Initializing WASM &amp; GPU…</div>
+      </div>
+
+      <div class="controls">
+        <button id="btn-play" class="btn primary" disabled>Play</button>
+        <button id="btn-skip" class="btn" disabled>Skip to Intro</button>
+        <span class="time mono" id="time-display">0:00.0 / 0:00.0</span>
+        <input id="seek" type="range" min="0" max="100000" value="0" step="10" disabled>
+      </div>
+
+      <div class="toolbar">
+        <label>
+          Backend
+          <select id="sel-backend">
+            <option value="auto">Auto (WebGPU → WebGL2)</option>
+            <option value="webgpu">WebGPU only</option>
+            <option value="webgl2">WebGL2 only</option>
+          </select>
+        </label>
+        <label>
+          Rate / Pitch
+          <select id="sel-rate">
+            <option value="native">Replay native</option>
+            <option value="nm">1.0x NM</option>
+            <option value="dt">1.5x DT (keep pitch)</option>
+            <option value="nc">1.5x NC (shift pitch)</option>
+            <option value="ht">0.75x HT (keep pitch)</option>
+          </select>
+        </label>
+        <label>
+          Music <input id="vol-music" type="range" min="0" max="1" step="0.05" value="0.55">
+        </label>
+        <label>
+          Hitsounds <input id="vol-hs" type="range" min="0" max="1" step="0.05" value="0.65">
+        </label>
+        <label>
+          BG Dim <input id="bg-dim" type="range" min="0" max="1" step="0.05" value="0.78">
+        </label>
+        <button id="btn-cors-test" class="btn">Test osu.direct CORS</button>
+        <label class="file-btn">
+          Load .osr <input id="file-osr" type="file" accept=".osr">
+        </label>
+        <label class="file-btn">
+          Load .osz <input id="file-osz" type="file" accept=".osz,.zip">
+        </label>
+      </div>
+    </section>
+
+    <section class="telemetry-grid">
+      <div class="card">
+        <h3>Load &amp; Init Breakdown</h3>
+        <dl class="kv mono" id="stats-load"></dl>
+      </div>
+      <div class="card">
+        <h3>GPU &amp; Memory</h3>
+        <dl class="kv mono" id="stats-gpu"></dl>
+      </div>
+      <div class="card">
+        <h3>Live Frame Timing</h3>
+        <dl class="kv mono" id="stats-live"></dl>
+      </div>
+      <div class="card">
+        <h3>Replay &amp; Audio Sync</h3>
+        <dl class="kv mono" id="stats-audio"></dl>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./player.js"></script>
+</body>
+</html>

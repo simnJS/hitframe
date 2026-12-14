@@ -51,7 +51,22 @@ Codes: `bad_request`, `not_osu_standard`, `invalid_replay`, `replay_url_unsuppor
     "hud": { "score": true, "combo": true, "accuracy": true, "hp_bar": true,
              "progress": true, "key_overlay": true, "hit_error_meter": true,
              "pp_counter": true, "judgment_counter": true, "mods": true,
-             "play_info": true }
+             "play_info": true, "unstable_rate": true, "strain_graph": false,
+             "aim_error_meter": false },
+    // customisation — see RenderSettings docs in crates/render/src/lib.rs
+    "break_dim": 0.5, "background_blur": 0.0, "background_parallax": false,
+    "kiai_flash": false,
+    "cursor_trail_length": 1.0, "cursor_trail_glow": false,
+    "cursor_rainbow": false, "cursor_ripples": false,
+    "cursor_scale_to_cs": false, "skin_cursor": true,
+    "slider_snaking_in": true, "slider_snaking_out": false,
+    "approach_circles": true, "combo_numbers": true, "hit_lighting": false,
+    "objects_rainbow": false, "objects_flash_to_beat": false,
+    "show_slider_breaks": false,
+    "combo_colors": [],          // [[r,g,b], …] overrides skin + beatmap colours
+    "playfield_scale": 1.0, "playfield_borders": false, "hud_scale": 1.0,
+    "motion_blur": 1,            // 1 = off, 2..16 sub-frames blended per frame
+    "results_screen_s": 0        // seconds of results screen after the play
   },
   "codec": "h264",            // h264 | hevc | av1
   "quality": "standard",      // low | standard | high
@@ -118,7 +133,28 @@ after `done` or `failed`.
 
 ### `GET /api/skins` — skin library
 
-`{"skins": [{"id": "default", "name": "Default", "author": "osu-replay", "preview_url": null}, …]}`
+```json
+{"skins": [
+  {"id": "default", "name": "Default", "author": "osu-replay",
+   "source": "builtin",            // builtin | catalog | upload
+   "preview_url": "/media/skins/default/preview.jpg",  // null until generated
+   "popularity": null,             // catalog: how widely used (for sorting), else null
+   "tags": []},                    // e.g. ["popular", "clean", "anime", "dark"]
+  {"id": "whitecat-2-1", "name": "WhiteCat 2.1", "author": "cyperdark",
+   "source": "catalog", "preview_url": "/media/skins/whitecat-2-1/preview.jpg",
+   "popularity": 98962, "tags": ["popular", "clean"]},
+  …
+]}
+```
+
+Order: built-in first, then catalog skins by popularity, then uploads (newest
+first). Catalog skins are well-known community skins offered by default; the
+server downloads a catalog skin from its source the first time it is used (or
+in the background at startup) and caches it; the render waits for it
+(`status: "downloading"`). Previews are frames rendered by our own renderer
+with that skin (same demo scene for every skin), generated once and cached.
+
+`GET /media/skins/{id}/preview.jpg` — the preview (16:9, 640x360).
 
 ### `POST /api/skins` — add a skin (multipart, field `skin`: .osk ≤ 100 MB)
 

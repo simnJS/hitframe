@@ -49,6 +49,12 @@ pub struct HudSettings {
     pub mods: bool,
     /// Player name, map title / difficulty.
     pub play_info: bool,
+    /// Unstable rate (UR) next to the hit error meter.
+    pub unstable_rate: bool,
+    /// Difficulty strain graph behind the progress bar.
+    pub strain_graph: bool,
+    /// Aim error meter (where hits landed relative to circle centres).
+    pub aim_error_meter: bool,
 }
 
 impl Default for HudSettings {
@@ -65,6 +71,9 @@ impl Default for HudSettings {
             judgment_counter: true,
             mods: true,
             play_info: true,
+            unstable_rate: true,
+            strain_graph: false,
+            aim_error_meter: false,
         }
     }
 }
@@ -94,6 +103,58 @@ pub struct RenderSettings {
     /// Layout of the frames handed to the sink. `Yuv420p` (the default) needs
     /// an even width and height; odd sizes fall back to `Rgba`.
     pub frame_format: FrameFormat,
+
+    // ----- Customisation (all free). Defaults keep the classic osu!stable look.
+    // Out-of-range values are clamped by the renderer.
+    /// Background dim during breaks when `undim_in_breaks` (0.0..=1.0).
+    pub break_dim: f32,
+    /// Background blur, 0.0 (sharp) ..= 1.0 (very blurred).
+    pub background_blur: f32,
+    /// Background drifts slightly with the cursor.
+    pub background_parallax: bool,
+    /// Brief playfield/background flash on each beat of kiai sections.
+    pub kiai_flash: bool,
+    /// Cursor trail length multiplier (0.25..=4.0).
+    pub cursor_trail_length: f32,
+    /// Additive glow on the cursor trail.
+    pub cursor_trail_glow: bool,
+    /// Cursor and trail cycle through hues.
+    pub cursor_rainbow: bool,
+    /// Expanding ripple at the cursor on every click.
+    pub cursor_ripples: bool,
+    /// Scale the cursor with circle size (CS), like lazer's option.
+    pub cursor_scale_to_cs: bool,
+    /// Use the skin's cursor; false = the built-in skin's cursor.
+    pub skin_cursor: bool,
+    /// Slider bodies grow from the head as they appear.
+    pub slider_snaking_in: bool,
+    /// Slider bodies shrink behind the ball as it travels.
+    pub slider_snaking_out: bool,
+    pub approach_circles: bool,
+    /// Numbers on hit circles.
+    pub combo_numbers: bool,
+    /// Glow under objects when hit (skin `lighting` element).
+    pub hit_lighting: bool,
+    /// Objects cycle through hues instead of combo colours.
+    pub objects_rainbow: bool,
+    /// Objects pulse on the beat during kiai sections.
+    pub objects_flash_to_beat: bool,
+    /// Mark slider breaks (combo lost on a slider tick/tail) with a small icon.
+    pub show_slider_breaks: bool,
+    /// Custom combo colours overriding skin and beatmap when non-empty.
+    pub combo_colors: Vec<[u8; 3]>,
+    /// Playfield size multiplier (0.5..=1.2; 1.0 = osu!stable).
+    pub playfield_scale: f32,
+    /// Draw the playfield's 512x384 border.
+    pub playfield_borders: bool,
+    /// HUD size multiplier (0.5..=2.0).
+    pub hud_scale: f32,
+    /// Motion blur: sub-frames rendered and averaged per output frame
+    /// (1 = off, up to 16).
+    pub motion_blur: u32,
+    /// Seconds of results screen (grade, stats, hit error / pp summary)
+    /// appended after the play; 0 = none. The pipeline extends the video.
+    pub results_screen_s: f32,
 }
 
 impl Default for RenderSettings {
@@ -113,6 +174,30 @@ impl Default for RenderSettings {
             hud: HudSettings::default(),
             player_name: None,
             frame_format: FrameFormat::Yuv420p,
+            break_dim: 0.5,
+            background_blur: 0.0,
+            background_parallax: false,
+            kiai_flash: false,
+            cursor_trail_length: 1.0,
+            cursor_trail_glow: false,
+            cursor_rainbow: false,
+            cursor_ripples: false,
+            cursor_scale_to_cs: false,
+            skin_cursor: true,
+            slider_snaking_in: true,
+            slider_snaking_out: false,
+            approach_circles: true,
+            combo_numbers: true,
+            hit_lighting: false,
+            objects_rainbow: false,
+            objects_flash_to_beat: false,
+            show_slider_breaks: false,
+            combo_colors: Vec::new(),
+            playfield_scale: 1.0,
+            playfield_borders: false,
+            hud_scale: 1.0,
+            motion_blur: 1,
+            results_screen_s: 0.0,
         }
     }
 }

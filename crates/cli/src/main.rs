@@ -12,12 +12,7 @@ mod demo;
 
 /// Render an osu! replay to a video.
 #[derive(Parser)]
-#[command(
-    name = "osu-render",
-    version,
-    after_help = "Environment:\n  OSU_RENDER_CHUNKS=N  render and encode H.264 in N parallel chunks, one GPU \
-                  renderer and one encoder session each (default 3; 1 = a single session)"
-)]
+#[command(name = "osu-render", version)]
 struct Args {
     /// The replay (.osr).
     #[arg(required_unless_present = "demo")]

@@ -61,18 +61,8 @@ impl<'a> Reporter<'a> {
     }
 
     /// One more frame is done (reported at most every `INTERVAL`, and at the last one).
-    #[cfg(test)]
     pub fn frame_done(&mut self) {
-        self.set_frames_done(self.frames_done + 1);
-    }
-
-    /// `frames_done` frames are done in all (reported at most every
-    /// `INTERVAL`, and at the last one).
-    pub fn set_frames_done(&mut self, frames_done: u64) {
-        if frames_done == self.frames_done {
-            return;
-        }
-        self.frames_done = frames_done;
+        self.frames_done += 1;
         let now = Instant::now();
         let due = self.last_emit.is_none_or(|t| now - t >= INTERVAL);
         if due || self.frames_done == self.frames_total {

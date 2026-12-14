@@ -493,8 +493,15 @@ fn render_video(
         output: job.output.clone(),
     };
     if job.stream_dir.is_some() {
-        // TODO(605a9349): pass `stream_dir` to the encoder (VideoOptions::stream_dir)
-        // once "Make video encoding 2x+ faster" lands it in osu-encode.
+        // TODO(stream, after 605a9349 lands): osu-encode has no HLS output
+        // yet. Once `VideoOptions` gains `stream_dir`, set it in the literal
+        // above from `job.stream_dir` (create the folder first) and drop this
+        // warning; the contract is `RenderJob::stream_dir` (stream.m3u8, EVENT
+        // playlist of fMP4 segments, ENDLIST at the end), which the server
+        // serves as /media/{id}/stream/. With chunked encoding (TODO(chunks)
+        // below) the playlist must list chunk 0's segments as soon as they
+        // exist, the next chunks' in timeline order (discontinuity + map per
+        // chunk if their init segments differ).
         tracing::warn!("live HLS stream requested, but this osu-encode cannot publish one yet");
     }
 
@@ -540,6 +547,18 @@ fn render_video(
     let encoder_name = encoder.encoder_name().to_owned();
     tracing::info!(gpu = %gpu, encoder = %encoder_name, frames = timeline.frames, "rendering");
 
+    // TODO(chunks, after 605a9349 lands): this single ffmpeg session is the
+    // bottleneck (render alone ~3800 fps at 1080p, render + encode 450-750:
+    // see `cargo run --release -p osu-pipeline --example throughput`). With
+    // `osu_encode::ChunkedEncoder::start(&video_options, Some(&audio_path),
+    // &chunk_frames)` -> (encoder, sinks): split `timeline.map_times()` into
+    // consecutive ranges of `chunk_frames`, give each range its own
+    // `Renderer::new(..)` (setup ~0.4 s, so few chunks) on its own thread
+    // with its sink, chunk 0 started first (it feeds the live stream), report
+    // progress as the sum over chunks, check `cancel` in every sink, render
+    // the thumbnail with any renderer, then `encoder.finish()` (concat +
+    // audio mux). Keep this single-session path for codecs the chunked
+    // encoder refuses (it is H.264 only).
     let result = (|| -> Result<()> {
         check_cancel(cancel)?;
         progress.start_frames(timeline.frames);

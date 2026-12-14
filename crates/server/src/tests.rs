@@ -12,7 +12,8 @@ use axum::{
     response::Response,
 };
 use osu_pipeline::{RenderOptions, Stage, osr};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -38,6 +39,8 @@ fn config(dir: &TempDir) -> Config {
             speed: 2.0,
         }),
         stream_keep: Duration::from_secs(3600),
+        catalog_path: None,
+        skin_prefetch: 0,
     }
 }
 
@@ -453,11 +456,139 @@ async fn uploaded_skin_is_listed_once() {
         &[("skin", Some("duplicate.osk"), &archive)],
     )
     .await;
-    assert_eq!(json(second).await, first);
     let library = json(get(&router, "/api/skins").await).await;
     assert_eq!(library["skins"].as_array().unwrap().len(), 2);
     assert_eq!(library["skins"][0]["id"], "default");
-    assert_eq!(library["skins"][1], first);
+    assert_eq!(first["source"], "upload");
+    assert_eq!(first["popularity"], Value::Null);
+    for mut skin in [json(second).await, library["skins"][1].clone()] {
+        // The background worker may publish the preview between requests.
+        skin["preview_url"] = Value::Null;
+        assert_eq!(skin, first);
+    }
+}
+
+fn catalog_entry(id: &str, url: &str, popularity: u64, contents: &[u8]) -> Value {
+    json!({
+        "id": id, "name": id, "author": "Example", "source_url": url,
+        "popularity": popularity, "tags": ["clean"],
+        "size": contents.len(), "sha256": format!("{:x}", Sha256::digest(contents)),
+    })
+}
+
+fn app_with_catalog(dir: &TempDir, entries: Value) -> Arc<App> {
+    let path = dir.path().join("catalog.json");
+    std::fs::write(&path, entries.to_string()).unwrap();
+    let mut config = config(dir);
+    config.catalog_path = Some(path);
+    App::open(config).unwrap()
+}
+
+#[tokio::test]
+async fn catalog_skins_are_listed_by_popularity_and_serve_previews() {
+    let dir = TempDir::new().unwrap();
+    let fixture_url = "https://example.test/skin.osk";
+    let app = app_with_catalog(
+        &dir,
+        json!([
+            catalog_entry("second-skin", fixture_url, 12, b"example"),
+            catalog_entry("first-skin", fixture_url, 34, b"example")
+        ]),
+    );
+    let router = routes::router(app.clone());
+    let library = json(get(&router, "/api/skins").await).await;
+    let skins = library["skins"].as_array().unwrap();
+    assert_eq!(skins.len(), 3);
+    assert_eq!(skins[0]["id"], "default");
+    assert_eq!(skins[0]["source"], "builtin");
+    assert_eq!(skins[1]["id"], "first-skin");
+    assert_eq!(skins[1]["source"], "catalog");
+    assert_eq!(skins[1]["popularity"], 34);
+    assert_eq!(skins[1]["tags"], json!(["clean"]));
+    assert_eq!(skins[1]["preview_url"], Value::Null);
+    assert_eq!(skins[2]["id"], "second-skin");
+
+    let url = "/media/skins/default/preview.jpg";
+    assert_eq!(get(&router, url).await.status(), StatusCode::NOT_FOUND);
+    let path = app.previews.path("default");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image::RgbImage::new(640, 360).save(&path).unwrap();
+    let library = json(get(&router, "/api/skins").await).await;
+    assert_eq!(library["skins"][0]["preview_url"], url);
+    let preview = get(&router, url).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(bytes(preview).await, std::fs::read(path).unwrap());
+}
+
+#[tokio::test]
+async fn catalog_first_use_shares_download_and_rejects_bad_sha256() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("skin.ini", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive
+        .write_all(b"[General]\nName: Catalog example")
+        .unwrap();
+    let archive: Arc<[u8]> = archive.finish().unwrap().into_inner().into();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        "/skin.osk",
+        axum::routing::get({
+            let requests = requests.clone();
+            let archive = archive.clone();
+            move |headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers[header::USER_AGENT], crate::download::AGENT);
+                requests.fetch_add(1, Ordering::Relaxed);
+                archive.to_vec()
+            }
+        }),
+    );
+    let listener = mock_listener().await;
+    let url = format!("http://{}/skin.osk", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let dir = TempDir::new().unwrap();
+    let good = catalog_entry("shared-skin", &url, 12, &archive);
+    let mut bad = catalog_entry("bad-hash", &url, 34, &archive);
+    bad["sha256"] = json!("0".repeat(64));
+    let entries = json!([good, bad]);
+    let app = app_with_catalog(&dir, entries.clone());
+    let entry = app.catalog.entry("shared-skin").unwrap();
+    assert!(app.catalog.needs_download(entry.id()));
+    let (a, b) = tokio::join!(app.catalog.ensure(entry), app.catalog.ensure(entry));
+    let path = a.unwrap();
+    assert_eq!(path, b.unwrap());
+    assert_eq!(path, app.paths.skins.join("shared-skin/skin.osk"));
+    assert_eq!(std::fs::read(&path).unwrap(), &*archive);
+    assert!(!app.catalog.needs_download(entry.id()));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let restarted = app_with_catalog(&dir, entries);
+    let entry = restarted.catalog.entry("shared-skin").unwrap();
+    assert_eq!(restarted.catalog.ensure(entry).await.unwrap(), path);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    let entry = app.catalog.entry("bad-hash").unwrap();
+    let (a, b) = tokio::join!(app.catalog.ensure(entry), app.catalog.ensure(entry));
+    for result in [a, b] {
+        assert!(result.unwrap_err().to_string().contains("SHA-256 mismatch"));
+    }
+    assert!(!app.paths.skins.join("bad-hash/skin.osk").exists());
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    server.abort();
+}
+
+async fn mock_listener() -> tokio::net::TcpListener {
+    let base = std::env::var("HANGAR_PORT_BASE").map_or(21080, |port| port.parse().unwrap());
+    let count = std::env::var("HANGAR_PORT_COUNT").map_or(20, |count| count.parse().unwrap());
+    for port in base..base + count {
+        if let Ok(bound) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            return bound;
+        }
+    }
+    panic!("bind mock HTTP server on a reserved port");
 }
 
 #[test]
@@ -476,7 +607,7 @@ fn queued_and_interrupted_renders_recover_in_fifo_order() {
         let status = RenderStatus::new(id.into(), &replay, Skin::default().reference, None);
         store.enqueue(status, job).unwrap();
     }
-    let (mut first, _) = store.next().unwrap().unwrap();
+    let (mut first, _) = store.next(|_| false).unwrap().unwrap();
     first.status = Status::Rendering;
     first.stage = Some(Stage::Rendering);
     first.progress = 0.6;
@@ -504,9 +635,9 @@ fn queued_and_interrupted_renders_recover_in_fifo_order() {
     assert_eq!(rerender.progress, 0.0);
     assert_eq!(rerender.queue_position, Some(0));
     for id in ["first123", "second12", "third123"] {
-        assert_eq!(store.next().unwrap().unwrap().0.id, id);
+        assert_eq!(store.next(|_| false).unwrap().unwrap().0.id, id);
     }
-    assert!(store.next().unwrap().is_none());
+    assert!(store.next(|_| false).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -554,16 +685,7 @@ async fn osu_oauth_links_refreshes_and_downloads_scores() {
         }))
         .with_state(refreshes.clone());
 
-    let base = std::env::var("HANGAR_PORT_BASE").map_or(21080, |port| port.parse().unwrap());
-    let count = std::env::var("HANGAR_PORT_COUNT").map_or(20, |count| count.parse().unwrap());
-    let mut listener = None;
-    for port in base..base + count {
-        if let Ok(bound) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            listener = Some(bound);
-            break;
-        }
-    }
-    let listener = listener.expect("bind mock osu! server on a reserved port");
+    let listener = mock_listener().await;
     let api_base = format!("http://{}", listener.local_addr().unwrap());
     let mock_server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
@@ -696,7 +818,7 @@ async fn osu_oauth_links_refreshes_and_downloads_scores() {
         );
     }
     for _ in 0..2 {
-        let (_, queued) = app.store.next().unwrap().unwrap();
+        let (_, queued) = app.store.next(|_| false).unwrap().unwrap();
         assert_eq!(queued.beatmapset_id, Some(757410));
     }
     let wrong_mode = post(

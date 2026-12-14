@@ -296,10 +296,12 @@ fn sad_replay_whole_render() {
         "{:?}",
         play.beatmap.title
     );
-    // The map is ~103 s long; the intro is skipped, ~2 s of outro.
+    // Objects from 25730 to 102530 ms, AR 8.5 (preempt 675 ms): the video
+    // starts 1.5 s before the first one fades in and ends 2 s after the last.
+    let expected_s = (102_530.0 + 2000.0 - (25_730.0 - 675.0 - 1500.0)) / 1000.0;
     assert!(
-        (95.0..115.0).contains(&summary.video_duration_s),
-        "{} s",
+        (summary.video_duration_s - expected_s).abs() <= 1.0 / 30.0,
+        "{} s, {expected_s} s expected",
         summary.video_duration_s
     );
     check_video(&job.output, 640, 360, 30, summary.frames);
@@ -308,5 +310,108 @@ fn sad_replay_whole_render() {
     let seen = seen.borrow();
     assert!(seen.windows(2).all(|w| w[0].fraction <= w[1].fraction));
     assert_eq!(seen.last().unwrap().stage, Stage::Done);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Mono 48 kHz samples of the MP4's audio track (AAC priming handled by ffmpeg).
+fn decode_audio(path: &Path) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// Hitsounds only (music muted): every sound starts within a couple of ms of
+/// the video time of its hit, so what is heard matches the frame shown.
+#[test]
+#[ignore = "needs testdata/cache/757410.osz (./scripts/fetch-testdata.sh); slow"]
+fn sad_replay_audio_in_sync() {
+    let (mut job, dir) = sad_job("sad-sync");
+    job.options.render.width = 640;
+    job.options.render.height = 360;
+    job.options.music_volume = 0.0;
+    job.options.hitsound_volume = 1.0;
+    let cancel = AtomicBool::new(false);
+    let (play, _) = osu_pipeline::prepare(&job, &mut |_| {}, &cancel).unwrap();
+    let sim = &play.sim;
+    let rate = sim.difficulty.clock_rate;
+    let start = sim.first_object_time() - 1000.0;
+    let end = start + 12_000.0;
+    let video = VideoJob {
+        output: job.output.clone(),
+        thumbnail: None,
+        stream_dir: None,
+        work_dir: job.work_dir.clone(),
+        options: job.options.clone(),
+        map_time_range: Some((start, end)),
+    };
+    osu_pipeline::render_play(&play, &video, &mut |_| {}, &cancel).unwrap();
+    let p = probe(&job.output);
+    for kind in ["video", "audio"] {
+        let t = num(&stream(&p, kind)["start_time"]);
+        assert!(t.abs() < 0.001, "{kind} stream starts at {t} s");
+    }
+    let audio = decode_audio(&job.output);
+    let rate_hz = 48_000.0;
+    // Onset: first sample above a fraction of the loudest one around the
+    // expected time; only sounds with silence before them are measured.
+    let times: Vec<f64> = sim
+        .hitsounds
+        .iter()
+        .map(|h| (h.time - start) / rate / 1000.0)
+        .filter(|&t| t > 0.1 && t < (end - start) / rate / 1000.0 - 0.1)
+        .collect();
+    let mut deltas = Vec::new();
+    for (i, &t) in times.iter().enumerate() {
+        if i > 0 && t - times[i - 1] < 0.12 {
+            continue;
+        }
+        let lo = ((t - 0.05) * rate_hz) as usize;
+        let hi = (((t + 0.05) * rate_hz) as usize).min(audio.len());
+        let peak = audio[lo..hi].iter().fold(0f32, |m, x| m.max(x.abs()));
+        if peak < 0.01 {
+            continue;
+        }
+        let onset = audio[lo..hi]
+            .iter()
+            .position(|x| x.abs() > peak * 0.2)
+            .unwrap()
+            + lo;
+        deltas.push(onset as f64 / rate_hz - t);
+    }
+    eprintln!(
+        "{} hitsounds measured, onset - hit (ms): {:?}",
+        deltas.len(),
+        deltas
+            .iter()
+            .map(|d| (d * 1000.0).round())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        deltas.len() >= 10,
+        "only {} hitsounds measured",
+        deltas.len()
+    );
+    let mut sorted = deltas.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median = sorted[sorted.len() / 2];
+    assert!(
+        median.abs() < 0.005,
+        "audio is {:.1} ms off the video",
+        median * 1000.0
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

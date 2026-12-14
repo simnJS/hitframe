@@ -32,7 +32,7 @@ pub use osu_renderer::{HudSettings, RenderSettings};
 pub use osu_sim::{BeatmapInfo, Grade, Stats};
 pub use timeline::Timeline;
 /// The building blocks, for callers that assemble a [`Play`] themselves.
-pub use {osu_renderer, osu_sim, osu_skin};
+pub use {osu_encode, osu_renderer, osu_sim, osu_skin};
 
 /// Everything about how the video looks and sounds. Serializable: the web
 /// server takes it as JSON from the upload form.

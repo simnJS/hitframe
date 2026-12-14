@@ -20,6 +20,16 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
+mod beatmap;
+mod difficulty;
+mod lazer;
+mod mods;
+mod pp;
+mod record;
+mod run;
+mod scoring;
+mod stable;
+
 pub use osr::{Keys, Mods, Replay, ReplayFrame};
 
 pub const PLAYFIELD_WIDTH: f32 = 512.0;
@@ -291,11 +301,17 @@ pub enum EventKind {
     Judgment(Judgment),
     /// Circle / slider head clicked: draw the hit explosion, add to hit error meter.
     HeadHit,
-    SliderTick { hit: bool },
-    SliderRepeat { hit: bool },
-    SliderEnd { hit: bool },
+    SliderTick {
+        hit: bool,
+    },
+    SliderRepeat {
+        hit: bool,
+    },
+    SliderEnd {
+        hit: bool,
+    },
     SpinnerBonus,
-    /// Combo of 20+ lost (stable plays the combobreak sound).
+    /// Combo of more than 20 lost (the game plays the combobreak sound).
     ComboBreak,
 }
 
@@ -382,7 +398,10 @@ pub struct Simulation {
     pub events: Vec<GameEvent>,
     /// Sorted by time.
     pub hitsounds: Vec<HitsoundEvent>,
-    /// Replay frames with mods applied (HR flip), sorted by time.
+    /// Replay frames in the same space as the objects, sorted by time. HR
+    /// replays are recorded in the flipped playfield, so their positions are
+    /// kept as is. The `(256, -500)` placeholders and frames with a negative
+    /// delta are dropped; maps older than format v5 get the +24 ms offset.
     pub frames: Vec<ReplayFrame>,
     /// Stats after each change, sorted by time. Before the first entry: zero
     /// stats with full HP.
@@ -397,8 +416,7 @@ pub struct Simulation {
 impl Simulation {
     /// Simulate `replay` on the beatmap given as raw .osu file contents.
     pub fn run(osu_file: &[u8], replay: &Replay) -> anyhow::Result<Simulation> {
-        let _ = (osu_file, replay);
-        anyhow::bail!("osu-sim: Simulation::run not implemented yet")
+        run::run(osu_file, replay)
     }
 
     /// Map time of the first object's start.
@@ -440,15 +458,25 @@ impl Simulation {
         let i = f.partition_point(|fr| fr.time <= t);
         if i == 0 {
             let a = f[0];
-            return CursorState { pos: Vec2::new(a.x, a.y), keys: a.keys };
+            return CursorState {
+                pos: Vec2::new(a.x, a.y),
+                keys: a.keys,
+            };
         }
         if i >= f.len() {
             let a = f[f.len() - 1];
-            return CursorState { pos: Vec2::new(a.x, a.y), keys: a.keys };
+            return CursorState {
+                pos: Vec2::new(a.x, a.y),
+                keys: a.keys,
+            };
         }
         let (a, b) = (f[i - 1], f[i]);
         let span = b.time - a.time;
-        let k = if span > 0.0 { ((t - a.time) / span) as f32 } else { 0.0 };
+        let k = if span > 0.0 {
+            ((t - a.time) / span) as f32
+        } else {
+            0.0
+        };
         CursorState {
             pos: Vec2::new(a.x, a.y).lerp(Vec2::new(b.x, b.y), k),
             keys: a.keys,

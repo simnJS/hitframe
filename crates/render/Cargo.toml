@@ -12,3 +12,10 @@ anyhow.workspace = true
 serde.workspace = true
 glam.workspace = true
 image.workspace = true
+wgpu = "31"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+fontdue = "0.9"
+
+[dev-dependencies]
+glam.workspace = true

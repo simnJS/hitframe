@@ -17,6 +17,7 @@ beatmapsets, skin library, SQLite database.
 | `GET /media/{id}.mp4` | the video (HTTP range requests supported) |
 | `GET /media/{id}.jpg` | the thumbnail |
 | `GET /media/{id}.osr` | the replay file (download name: `{player} - {artist} - {title} [{version}].osr`) |
+| `GET /media/{id}/stream/stream.m3u8` and `GET /media/{id}/stream/*` | live HLS stream of the video **while it renders** (EVENT playlist, fMP4 segments, audio included; `#EXT-X-ENDLIST` when complete). `Cache-Control: no-cache` on the playlist. Available from the first segment until some time after `done` (then the MP4 is the reference; the stream may be deleted). |
 
 ## JSON API
 
@@ -50,7 +51,22 @@ Codes: `bad_request`, `not_osu_standard`, `invalid_replay`, `replay_url_unsuppor
     "hud": { "score": true, "combo": true, "accuracy": true, "hp_bar": true,
              "progress": true, "key_overlay": true, "hit_error_meter": true,
              "pp_counter": true, "judgment_counter": true, "mods": true,
-             "play_info": true }
+             "play_info": true, "unstable_rate": true, "strain_graph": false,
+             "aim_error_meter": false },
+    // customisation — see RenderSettings docs in crates/render/src/lib.rs
+    "break_dim": 0.5, "background_blur": 0.0, "background_parallax": false,
+    "kiai_flash": false,
+    "cursor_trail_length": 1.0, "cursor_trail_glow": false,
+    "cursor_rainbow": false, "cursor_ripples": false,
+    "cursor_scale_to_cs": false, "skin_cursor": true,
+    "slider_snaking_in": true, "slider_snaking_out": false,
+    "approach_circles": true, "combo_numbers": true, "hit_lighting": false,
+    "objects_rainbow": false, "objects_flash_to_beat": false,
+    "show_slider_breaks": false,
+    "combo_colors": [],          // [[r,g,b], …] overrides skin + beatmap colours
+    "playfield_scale": 1.0, "playfield_borders": false, "hud_scale": 1.0,
+    "motion_blur": 1,            // 1 = off, 2..16 sub-frames blended per frame
+    "results_screen_s": 0        // seconds of results screen after the play
   },
   "codec": "h264",            // h264 | hevc | av1
   "quality": "standard",      // low | standard | high
@@ -94,6 +110,8 @@ Limits the server enforces: width×height ≤ 3840×2160 (even numbers), fps ∈
     "video_duration_s": 103.4, "width": 1920, "height": 1080, "fps": 60,
     "size_bytes": 48123456, "encoder": "h264_nvenc"
   },
+  "stream_url": "/media/aB3dE9xQ/stream/stream.m3u8", // once the first segment exists (rendering), null before
+  "video_duration_s": 103.4,               // known once rendering starts: lets the player decide when to start
   "video_url": "/media/aB3dE9xQ.mp4",      // when done
   "thumbnail_url": "/media/aB3dE9xQ.jpg",  // when done
   "replay_url": "/media/aB3dE9xQ.osr",
@@ -115,7 +133,28 @@ after `done` or `failed`.
 
 ### `GET /api/skins` — skin library
 
-`{"skins": [{"id": "default", "name": "Default", "author": "osu-replay", "preview_url": null}, …]}`
+```json
+{"skins": [
+  {"id": "default", "name": "Default", "author": "osu-replay",
+   "source": "builtin",            // builtin | catalog | upload
+   "preview_url": "/media/skins/default/preview.jpg",  // null until generated
+   "popularity": null,             // catalog: how widely used (for sorting), else null
+   "tags": []},                    // e.g. ["popular", "clean", "anime", "dark"]
+  {"id": "whitecat-2-1", "name": "WhiteCat 2.1", "author": "cyperdark",
+   "source": "catalog", "preview_url": "/media/skins/whitecat-2-1/preview.jpg",
+   "popularity": 98962, "tags": ["popular", "clean"]},
+  …
+]}
+```
+
+Order: built-in first, then catalog skins by popularity, then uploads (newest
+first). Catalog skins are well-known community skins offered by default; the
+server downloads a catalog skin from its source the first time it is used (or
+in the background at startup) and caches it; the render waits for it
+(`status: "downloading"`). Previews are frames rendered by our own renderer
+with that skin (same demo scene for every skin), generated once and cached.
+
+`GET /media/skins/{id}/preview.jpg` — the preview (16:9, 640x360).
 
 ### `POST /api/skins` — add a skin (multipart, field `skin`: .osk ≤ 100 MB)
 
@@ -141,3 +180,14 @@ once; the server then downloads replays with it, refreshing the token itself.
 - `GET /auth/osu/callback?code&state` → stores the token pair in
   `$OSU_REPLAY_DATA/osu_token.json`, shows the linked username.
 - Without a linked account, score links fail with `osu_api_not_configured`.
+
+## Progressive playback (watch while it renders)
+
+Renders are much faster than real time, so the share page starts playing the
+HLS `stream_url` as soon as it appears, while the render keeps going ahead of
+the playhead. The player starts only when it can play to the end without
+stalling: remaining render time `(1 - progress) * eta-based estimate` ≤ video
+time left after the current position (plus a small margin); otherwise it shows
+the progress and starts later. When the status becomes `done`, the page keeps
+the current position and switches to the MP4 (`video_url`) at the next
+convenient moment (or on pause / seek), which also enables download.

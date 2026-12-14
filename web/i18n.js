@@ -122,6 +122,20 @@ const STRINGS = {
     'progress.fpsValue': '{fps} fps',
     'progress.dash': '—',
     'progress.redirecting': 'Opening share page…',
+    'progress.downloadVideo': 'Download video',
+    'progress.watchingDone': 'Render complete. Keep watching, download the video, or open the share page.',
+
+    // Live player (progressive playback while rendering)
+    'player.label': 'Replay video',
+    'player.waitingFirst': 'The video starts here as soon as its first seconds are rendered.',
+    'player.startingIn': 'Starting in {seconds} s…',
+    'player.starting': 'Starting…',
+    'player.startingSoon': 'Starting soon…',
+    'player.pressPlay': 'Press play to watch while it renders',
+    'player.unsupported': 'The video appears here when the render is complete.',
+    'player.liveBadge': 'Rendering live · {pct}%',
+    'player.stalled': 'Rendering… {pct}% · resumes in a moment',
+    'player.unmute': 'Unmute',
 
     // Status & stage labels
     'status.queued': 'Queued',

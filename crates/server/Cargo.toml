@@ -1,0 +1,17 @@
+[package]
+name = "osu-replay-server"
+description = "Web app: upload a replay or paste a link, get a rendered video and a share page"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+osu-pipeline.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }

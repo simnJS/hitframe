@@ -1,0 +1,20 @@
+[package]
+name = "osu-pipeline"
+description = "End-to-end replay render: replay + beatmap + skin -> simulation -> frames -> MP4"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+osr.workspace = true
+osu-sim.workspace = true
+osu-skin.workspace = true
+osu-renderer.workspace = true
+osu-encode.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zip.workspace = true
+image.workspace = true
+md5.workspace = true

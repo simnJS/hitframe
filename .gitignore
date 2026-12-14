@@ -1,0 +1,9 @@
+/target
+# Lockfile kept out of git while crates are developed in parallel worktrees
+# (avoids merge conflicts); it gets committed once the stack stabilizes.
+Cargo.lock
+/testdata/cache/
+/data/
+*.mp4
+*.wav
+.env

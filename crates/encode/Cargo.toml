@@ -1,0 +1,13 @@
+[package]
+name = "osu-encode"
+description = "Video encoding (ffmpeg, NVENC when available) and audio mixing (music + hitsounds, DT/HT/NC) for replay renders"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+osu-sim.workspace = true
+osu-skin.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tracing.workspace = true

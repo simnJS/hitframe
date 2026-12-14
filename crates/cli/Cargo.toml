@@ -1,0 +1,18 @@
+[package]
+name = "osu-render-cli"
+description = "Command line renderer: osu-render replay.osr --beatmap map.osz -o out.mp4"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "osu-render"
+path = "src/main.rs"
+
+[dependencies]
+osu-pipeline.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }

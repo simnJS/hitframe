@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Shared third-party versions. Crate-specific extra deps go in the crate's own
+# Cargo.toml (not here) to avoid merge conflicts between parallel work.
+[workspace.dependencies]
+osr = { path = "crates/osr" }
+osu-sim = { path = "crates/sim" }
+osu-skin = { path = "crates/skin" }
+osu-renderer = { path = "crates/render" }
+osu-encode = { path = "crates/encode" }
+osu-pipeline = { path = "crates/pipeline" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+glam = { version = "0.34", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+lzma-rs = "0.3"
+md5 = "0.8"
+
+# Dependencies (image decoding, LZMA, wgpu…) are slow unoptimized; tests stay quick.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

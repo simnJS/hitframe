@@ -17,6 +17,7 @@
 
 import { t } from '/static/i18n.js';
 import { el } from '/static/format.js';
+import { approachRing } from '/static/icons.js';
 
 const HLS_MODULE = '/static/vendor/hls.js/hls.light.min.mjs';
 /** Seconds encoded ahead of the playhead, and of slack on the remaining render time, to (re)start. */
@@ -41,18 +42,16 @@ function finite(value) {
 export function createLivePlayer() {
   const video = el('video', {
     class: 'share-video',
-    controls: true,
+    // Controls appear once there is something to play (see render()).
+    controls: false,
     playsinline: true,
     preload: 'auto',
     'aria-label': t('player.label'),
   });
   const overlayText = el('p', { class: 'live-overlay-text' });
-  const overlay = el(
-    'div',
-    { class: 'live-overlay' },
-    el('div', { class: 'spinner', 'aria-hidden': 'true' }),
-    overlayText,
-  );
+  const waitRing = approachRing(40);
+  waitRing.element.classList.add('is-looping');
+  const overlay = el('div', { class: 'live-overlay' }, waitRing.element, overlayText);
   const badgeText = el('span', null);
   const badgeSpinner = el('span', { class: 'live-badge-spinner', 'aria-hidden': 'true', hidden: true });
   const badgeDot = el('span', { class: 'live-dot', 'aria-hidden': 'true' });
@@ -70,7 +69,8 @@ export function createLivePlayer() {
     },
     t('player.unmute'),
   );
-  const element = el('div', { class: 'player-stage live-stage', hidden: true }, video, overlay, badge, unmute);
+  // Shown from the start (with its waiting overlay) so the page does not jump when it starts.
+  const element = el('div', { class: 'player-stage live-stage' }, video, overlay, badge, unmute);
 
   let status = null;
   let statusAt = 0;
@@ -195,6 +195,7 @@ export function createLivePlayer() {
   }
 
   function render() {
+    video.controls = mode === 'hls' || mode === 'native' || mode === 'mp4';
     const pct = finite(status?.progress) ? Math.round(Math.max(0, Math.min(1, status.progress)) * 100) : 0;
     const live = mode === 'hls' || mode === 'native';
     if (live && !isDone() && started) {
@@ -380,9 +381,8 @@ export function createLivePlayer() {
     if (!data || destroyed) return;
     status = data;
     statusAt = performance.now();
-    if (data.status === 'rendering' || data.stream_url) {
-      element.hidden = false;
-    }
+    // A failed render has nothing to play.
+    element.hidden = data.status === 'failed' && mode === 'idle';
     if (data.stream_url && mode === 'idle' && !hlsUnsupported && !mp4Url) {
       attach(data.stream_url);
     }

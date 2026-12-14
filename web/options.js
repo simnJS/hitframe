@@ -1,8 +1,11 @@
 /**
- * RenderOptions schema, presets, defaults, diff summary, and localStorage
- * persistence. Matches `docs/api.md`, `osu_pipeline::RenderOptions`, and
- * `osu_renderer::RenderSettings` / `HudSettings`.
+ * RenderOptions schema, style presets, defaults, change summary, and
+ * localStorage persistence. Matches `docs/api.md`, `osu_pipeline::RenderOptions`,
+ * and `osu_renderer::RenderSettings` / `HudSettings`. The `audio` group is the
+ * one task 220ce1 adds server-side; until it lands the server ignores it.
  */
+
+import { formatDecimal } from '/static/format.js';
 
 const STORAGE_KEY = 'osu_replay_prefs_v1';
 
@@ -23,17 +26,19 @@ export const MOTION_BLUR_OPTIONS = [1, 2, 4, 8, 16];
 
 export const RESULTS_SCREEN_OPTIONS = [0, 3, 5, 10];
 
+export const AUDIO_OFFSET_RANGE = { min: -200, max: 200, step: 5 };
+
 export const MAX_COMBO_COLORS = 8;
 
 export const DEFAULT_COMBO_PALETTE = [
-  [255, 86, 156],
-  [86, 194, 255],
-  [75, 227, 138],
-  [247, 195, 74],
-  [180, 120, 255],
-  [255, 126, 86],
-  [86, 240, 227],
-  [255, 86, 210],
+  [255, 102, 170],
+  [92, 184, 240],
+  [92, 207, 138],
+  [232, 184, 74],
+  [193, 140, 240],
+  [255, 138, 92],
+  [92, 224, 214],
+  [237, 237, 237],
 ];
 
 export const HUD_KEYS = [
@@ -78,6 +83,19 @@ export function allHud(value) {
     hud[key] = Boolean(value);
   }
   return hud;
+}
+
+export function defaultAudio() {
+  return {
+    master_volume: 1.0,
+    use_beatmap_hitsounds: true,
+    combo_break_sound: true,
+    slider_slide_sounds: false,
+    spinner_sounds: true,
+    nightcore_beats: true,
+    keep_pitch_on_rate_change: true,
+    audio_offset_ms: 0,
+  };
 }
 
 export function defaultOptions() {
@@ -126,18 +144,18 @@ export function defaultOptions() {
     music_volume: 0.6,
     hitsound_volume: 0.6,
     skip_intro: true,
+    audio: defaultAudio(),
   };
 }
 
 /**
- * Curated presets that set visual/gameplay/HUD/effects values while leaving
- * the user's video resolution/fps/codec/quality and audio volumes intact.
+ * Style presets: they set how the play looks (objects, cursor, HUD, effects)
+ * and leave video quality, encoding and every sound setting alone.
  */
-export const SETTINGS_PRESETS = [
+export const STYLE_PRESETS = [
   {
-    id: 'classic',
+    id: 'standard',
     render: {},
-    skip_intro: true,
   },
   {
     id: 'clean',
@@ -148,16 +166,14 @@ export const SETTINGS_PRESETS = [
         hit_error_meter: true,
       },
     },
-    skip_intro: true,
   },
   {
-    id: 'streamer',
+    id: 'full',
     render: {
       show_slider_breaks: true,
       hud: allHud(true),
       results_screen_s: 5,
     },
-    skip_intro: true,
   },
   {
     id: 'cinematic',
@@ -171,7 +187,6 @@ export const SETTINGS_PRESETS = [
       hud: allHud(false),
       motion_blur: 8,
     },
-    skip_intro: true,
   },
 ];
 
@@ -183,6 +198,12 @@ function clamp(v, min, max, fallback) {
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
   return round2(Math.min(max, Math.max(min, n)));
+}
+
+function clampInt(v, min, max, fallback) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
 }
 
 function boolOr(v, fallback) {
@@ -205,16 +226,24 @@ function normalizeComboColors(raw) {
   return out;
 }
 
-function normalizeMotionBlur(v, fallback) {
-  const n = Math.round(Number(v));
-  if (MOTION_BLUR_OPTIONS.includes(n)) return n;
-  return fallback;
+function oneOf(list, v, fallback) {
+  const n = Number(v);
+  return list.includes(n) ? n : fallback;
 }
 
-function normalizeResultsScreen(v, fallback) {
-  const n = Number(v);
-  if (RESULTS_SCREEN_OPTIONS.includes(n)) return n;
-  return fallback;
+function normalizeAudio(raw) {
+  const def = defaultAudio();
+  const a = raw && typeof raw === 'object' ? raw : {};
+  return {
+    master_volume: clamp(a.master_volume, 0, 1, def.master_volume),
+    use_beatmap_hitsounds: boolOr(a.use_beatmap_hitsounds, def.use_beatmap_hitsounds),
+    combo_break_sound: boolOr(a.combo_break_sound, def.combo_break_sound),
+    slider_slide_sounds: boolOr(a.slider_slide_sounds, def.slider_slide_sounds),
+    spinner_sounds: boolOr(a.spinner_sounds, def.spinner_sounds),
+    nightcore_beats: boolOr(a.nightcore_beats, def.nightcore_beats),
+    keep_pitch_on_rate_change: boolOr(a.keep_pitch_on_rate_change, def.keep_pitch_on_rate_change),
+    audio_offset_ms: clampInt(a.audio_offset_ms, AUDIO_OFFSET_RANGE.min, AUDIO_OFFSET_RANGE.max, def.audio_offset_ms),
+  };
 }
 
 export function normalizeOptions(raw) {
@@ -222,9 +251,9 @@ export function normalizeOptions(raw) {
   if (!raw || typeof raw !== 'object') return def;
 
   const r = raw.render && typeof raw.render === 'object' ? raw.render : {};
+  const dr = def.render;
   const preset = RESOLUTION_PRESETS.find((p) => p.width === r.width && p.height === r.height)
     || RESOLUTION_PRESETS[1];
-  const fps = FPS_OPTIONS.includes(Number(r.fps)) ? Number(r.fps) : def.render.fps;
 
   const hudRaw = r.hud && typeof r.hud === 'object' ? r.hud : {};
   const hud = defaultHud();
@@ -236,40 +265,40 @@ export function normalizeOptions(raw) {
     render: {
       width: preset.width,
       height: preset.height,
-      fps,
-      background_dim: clamp(r.background_dim, 0, 1, def.render.background_dim),
-      undim_in_breaks: boolOr(r.undim_in_breaks, def.render.undim_in_breaks),
-      break_dim: clamp(r.break_dim, 0, 1, def.render.break_dim),
-      background_blur: clamp(r.background_blur, 0, 1, def.render.background_blur),
-      background_parallax: boolOr(r.background_parallax, def.render.background_parallax),
-      kiai_flash: boolOr(r.kiai_flash, def.render.kiai_flash),
-      cursor_size: clamp(r.cursor_size, 0.5, 2.0, def.render.cursor_size),
-      cursor_trail: boolOr(r.cursor_trail, def.render.cursor_trail),
-      cursor_trail_length: clamp(r.cursor_trail_length, 0.25, 4.0, def.render.cursor_trail_length),
-      cursor_trail_glow: boolOr(r.cursor_trail_glow, def.render.cursor_trail_glow),
-      cursor_rainbow: boolOr(r.cursor_rainbow, def.render.cursor_rainbow),
-      cursor_ripples: boolOr(r.cursor_ripples, def.render.cursor_ripples),
-      cursor_scale_to_cs: boolOr(r.cursor_scale_to_cs, def.render.cursor_scale_to_cs),
-      skin_cursor: boolOr(r.skin_cursor, def.render.skin_cursor),
-      slider_snaking_in: boolOr(r.slider_snaking_in, def.render.slider_snaking_in),
-      slider_snaking_out: boolOr(r.slider_snaking_out, def.render.slider_snaking_out),
-      approach_circles: boolOr(r.approach_circles, def.render.approach_circles),
-      combo_numbers: boolOr(r.combo_numbers, def.render.combo_numbers),
-      follow_points: boolOr(r.follow_points, def.render.follow_points),
-      hit_lighting: boolOr(r.hit_lighting, def.render.hit_lighting),
-      beatmap_colors: boolOr(r.beatmap_colors, def.render.beatmap_colors),
+      fps: oneOf(FPS_OPTIONS, r.fps, dr.fps),
+      background_dim: clamp(r.background_dim, 0, 1, dr.background_dim),
+      undim_in_breaks: boolOr(r.undim_in_breaks, dr.undim_in_breaks),
+      break_dim: clamp(r.break_dim, 0, 1, dr.break_dim),
+      background_blur: clamp(r.background_blur, 0, 1, dr.background_blur),
+      background_parallax: boolOr(r.background_parallax, dr.background_parallax),
+      kiai_flash: boolOr(r.kiai_flash, dr.kiai_flash),
+      cursor_size: clamp(r.cursor_size, 0.5, 2.0, dr.cursor_size),
+      cursor_trail: boolOr(r.cursor_trail, dr.cursor_trail),
+      cursor_trail_length: clamp(r.cursor_trail_length, 0.25, 4.0, dr.cursor_trail_length),
+      cursor_trail_glow: boolOr(r.cursor_trail_glow, dr.cursor_trail_glow),
+      cursor_rainbow: boolOr(r.cursor_rainbow, dr.cursor_rainbow),
+      cursor_ripples: boolOr(r.cursor_ripples, dr.cursor_ripples),
+      cursor_scale_to_cs: boolOr(r.cursor_scale_to_cs, dr.cursor_scale_to_cs),
+      skin_cursor: boolOr(r.skin_cursor, dr.skin_cursor),
+      slider_snaking_in: boolOr(r.slider_snaking_in, dr.slider_snaking_in),
+      slider_snaking_out: boolOr(r.slider_snaking_out, dr.slider_snaking_out),
+      approach_circles: boolOr(r.approach_circles, dr.approach_circles),
+      combo_numbers: boolOr(r.combo_numbers, dr.combo_numbers),
+      follow_points: boolOr(r.follow_points, dr.follow_points),
+      hit_lighting: boolOr(r.hit_lighting, dr.hit_lighting),
+      beatmap_colors: boolOr(r.beatmap_colors, dr.beatmap_colors),
       combo_colors: normalizeComboColors(r.combo_colors),
-      objects_rainbow: boolOr(r.objects_rainbow, def.render.objects_rainbow),
-      objects_flash_to_beat: boolOr(r.objects_flash_to_beat, def.render.objects_flash_to_beat),
-      hit_judgments: boolOr(r.hit_judgments, def.render.hit_judgments),
-      hide_300s: boolOr(r.hide_300s, def.render.hide_300s),
-      show_slider_breaks: boolOr(r.show_slider_breaks, def.render.show_slider_breaks),
+      objects_rainbow: boolOr(r.objects_rainbow, dr.objects_rainbow),
+      objects_flash_to_beat: boolOr(r.objects_flash_to_beat, dr.objects_flash_to_beat),
+      hit_judgments: boolOr(r.hit_judgments, dr.hit_judgments),
+      hide_300s: boolOr(r.hide_300s, dr.hide_300s),
+      show_slider_breaks: boolOr(r.show_slider_breaks, dr.show_slider_breaks),
       hud,
-      hud_scale: clamp(r.hud_scale, 0.5, 2.0, def.render.hud_scale),
-      playfield_scale: clamp(r.playfield_scale, 0.5, 1.2, def.render.playfield_scale),
-      playfield_borders: boolOr(r.playfield_borders, def.render.playfield_borders),
-      motion_blur: normalizeMotionBlur(r.motion_blur, def.render.motion_blur),
-      results_screen_s: normalizeResultsScreen(r.results_screen_s, def.render.results_screen_s),
+      hud_scale: clamp(r.hud_scale, 0.5, 2.0, dr.hud_scale),
+      playfield_scale: clamp(r.playfield_scale, 0.5, 1.2, dr.playfield_scale),
+      playfield_borders: boolOr(r.playfield_borders, dr.playfield_borders),
+      motion_blur: oneOf(MOTION_BLUR_OPTIONS, r.motion_blur, dr.motion_blur),
+      results_screen_s: oneOf(RESULTS_SCREEN_OPTIONS, r.results_screen_s, dr.results_screen_s),
     },
     codec: CODEC_OPTIONS.includes(raw.codec) ? raw.codec : def.codec,
     quality: QUALITY_OPTIONS.includes(raw.quality) ? raw.quality : def.quality,
@@ -277,51 +306,12 @@ export function normalizeOptions(raw) {
     music_volume: clamp(raw.music_volume, 0, 1, def.music_volume),
     hitsound_volume: clamp(raw.hitsound_volume, 0, 1, def.hitsound_volume),
     skip_intro: boolOr(raw.skip_intro, def.skip_intro),
+    audio: normalizeAudio(raw.audio),
   };
 }
 
-export function applyPreset(currentOptions, presetId) {
-  const preset = SETTINGS_PRESETS.find((p) => p.id === presetId);
-  if (!preset) return normalizeOptions(currentOptions);
-
-  const cur = normalizeOptions(currentOptions);
-  const base = defaultOptions();
-  const nextRender = {
-    ...base.render,
-    width: cur.render.width,
-    height: cur.render.height,
-    fps: cur.render.fps,
-    ...preset.render,
-    hud: preset.render.hud ? { ...defaultHud(), ...preset.render.hud } : defaultHud(),
-    combo_colors: Array.isArray(preset.render.combo_colors)
-      ? preset.render.combo_colors.map((c) => [...c])
-      : [],
-  };
-
-  return normalizeOptions({
-    render: nextRender,
-    codec: cur.codec,
-    quality: cur.quality,
-    hardware_encoding: cur.hardware_encoding,
-    music_volume: cur.music_volume,
-    hitsound_volume: cur.hitsound_volume,
-    skip_intro: preset.skip_intro ?? base.skip_intro,
-  });
-}
-
-function near(a, b) {
-  return Math.abs(Number(a) - Number(b)) < 0.001;
-}
-
-function comboColorsEqual(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][2] !== b[i][2]) return false;
-  }
-  return true;
-}
-
-const VISUAL_BOOL_KEYS = [
+/** Values a style preset controls (everything in `render` except size and fps). */
+const STYLE_BOOL_KEYS = [
   'undim_in_breaks',
   'background_parallax',
   'kiai_flash',
@@ -346,7 +336,7 @@ const VISUAL_BOOL_KEYS = [
   'playfield_borders',
 ];
 
-const VISUAL_NUM_KEYS = [
+const STYLE_NUM_KEYS = [
   'background_dim',
   'break_dim',
   'background_blur',
@@ -358,38 +348,47 @@ const VISUAL_NUM_KEYS = [
   'results_screen_s',
 ];
 
+export function applyPreset(currentOptions, presetId) {
+  const preset = STYLE_PRESETS.find((p) => p.id === presetId);
+  const cur = normalizeOptions(currentOptions);
+  if (!preset) return cur;
+
+  const base = defaultOptions();
+  return normalizeOptions({
+    ...cur,
+    render: {
+      ...base.render,
+      width: cur.render.width,
+      height: cur.render.height,
+      fps: cur.render.fps,
+      ...preset.render,
+      hud: preset.render.hud ? { ...defaultHud(), ...preset.render.hud } : defaultHud(),
+      combo_colors: [],
+    },
+  });
+}
+
+function near(a, b) {
+  return Math.abs(Number(a) - Number(b)) < 0.001;
+}
+
+function sameStyle(a, b) {
+  if (a.render.combo_colors.length !== b.render.combo_colors.length) return false;
+  for (let i = 0; i < a.render.combo_colors.length; i += 1) {
+    const x = a.render.combo_colors[i];
+    const y = b.render.combo_colors[i];
+    if (x[0] !== y[0] || x[1] !== y[1] || x[2] !== y[2]) return false;
+  }
+  if (STYLE_BOOL_KEYS.some((k) => a.render[k] !== b.render[k])) return false;
+  if (STYLE_NUM_KEYS.some((k) => !near(a.render[k], b.render[k]))) return false;
+  return HUD_KEYS.every((k) => a.render.hud[k] === b.render.hud[k]);
+}
+
+/** The style preset the options match, or null for a custom mix. */
 export function detectActivePreset(options) {
   const cur = normalizeOptions(options);
-  for (const preset of SETTINGS_PRESETS) {
-    const target = applyPreset(cur, preset.id);
-    let matches = cur.skip_intro === target.skip_intro
-      && comboColorsEqual(cur.render.combo_colors, target.render.combo_colors);
-
-    if (matches) {
-      for (const k of VISUAL_BOOL_KEYS) {
-        if (cur.render[k] !== target.render[k]) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const k of VISUAL_NUM_KEYS) {
-        if (!near(cur.render[k], target.render[k])) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) {
-      for (const hk of HUD_KEYS) {
-        if (cur.render.hud[hk] !== target.render.hud[hk]) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (matches) return preset.id;
+  for (const preset of STYLE_PRESETS) {
+    if (sameStyle(cur, applyPreset(cur, preset.id))) return preset.id;
   }
   return null;
 }
@@ -401,7 +400,7 @@ export function rgbToHex([r, g, b]) {
 
 export function hexToRgb(hex) {
   const clean = String(hex || '').replace(/^#/, '');
-  if (!/^[0-9a-f]{6}$/i.test(clean)) return [255, 86, 156];
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return [255, 102, 170];
   return [
     parseInt(clean.slice(0, 2), 16),
     parseInt(clean.slice(2, 4), 16),
@@ -420,161 +419,103 @@ export function resolutionLabelFor(width, height) {
 }
 
 /**
- * Inspects every field against `defaultOptions()` and returns:
- * - `counts`: per-section change counts + `total`
- * - `items`: concise human-readable diff tokens (localized via `t`)
- * - `presetId`: active preset id if visual settings match a preset
+ * Every field that differs from `defaultOptions()`, as short localized tokens.
+ * Returns `{ total, counts, items, presetId }`:
+ * - `counts`: per settings group (quality, volume, objects, cursor, hud, audio, video)
+ * - `items`: `{ group, label, style }`, `style` when a style preset sets it
+ * - `presetId`: the style preset the options match, or null
  */
 export function summarizeChanges(options, t) {
   const cur = normalizeOptions(options);
   const def = defaultOptions();
   const r = cur.render;
   const dr = def.render;
+  const a = cur.audio;
+  const da = def.audio;
+  const pct = (v) => Math.round(v * 100);
+  const x2 = (v) => formatDecimal(v, 2);
 
-  const counts = {
-    video: 0,
-    audio: 0,
-    background: 0,
-    cursor: 0,
-    objects: 0,
-    hud: 0,
-    effects: 0,
-    total: 0,
-  };
+  const counts = { quality: 0, volume: 0, objects: 0, cursor: 0, hud: 0, audio: 0, video: 0 };
   const items = [];
-
-  const push = (section, label) => {
-    counts[section] += 1;
-    counts.total += 1;
-    if (label) items.push(label);
+  const push = (group, label, style = false) => {
+    counts[group] += 1;
+    items.push({ group, label, style });
+  };
+  const flag = (group, changed, key, style = true) => {
+    if (changed) push(group, t(key), style);
   };
 
-  // Video
-  if (r.width !== dr.width || r.height !== dr.height) {
-    push('video', resolutionLabelFor(r.width, r.height));
-  }
-  if (r.fps !== dr.fps) {
-    push('video', t('options.fpsUnit', { fps: r.fps }));
-  }
-  if (cur.codec !== def.codec) {
-    push('video', cur.codec.toUpperCase());
-  }
-  if (cur.quality !== def.quality) {
-    push('video', t(`summary.quality.${cur.quality}`));
-  }
-  if (cur.hardware_encoding !== def.hardware_encoding) {
-    push('video', t('summary.swEncode'));
-  }
+  // Quality and volume (on the first screen)
+  if (r.width !== dr.width || r.height !== dr.height) push('quality', resolutionLabelFor(r.width, r.height));
+  if (r.fps !== dr.fps) push('quality', t('options.fpsUnit', { fps: r.fps }));
+  if (!near(cur.music_volume, def.music_volume)) push('volume', t('summary.musicVol', { pct: pct(cur.music_volume) }));
+  if (!near(cur.hitsound_volume, def.hitsound_volume)) push('volume', t('summary.hitsoundVol', { pct: pct(cur.hitsound_volume) }));
 
-  // Audio
-  if (!near(cur.music_volume, def.music_volume)) {
-    push('audio', t('summary.musicVol', { pct: Math.round(cur.music_volume * 100) }));
-  }
-  if (!near(cur.hitsound_volume, def.hitsound_volume)) {
-    push('audio', t('summary.hitsoundVol', { pct: Math.round(cur.hitsound_volume * 100) }));
-  }
-
-  // Background
-  if (!near(r.background_dim, dr.background_dim)) {
-    push('background', t('summary.bgDim', { pct: Math.round(r.background_dim * 100) }));
-  }
-  if (r.undim_in_breaks !== dr.undim_in_breaks) {
-    push('background', t('summary.noUndim'));
-  }
-  if (!near(r.break_dim, dr.break_dim)) {
-    push('background', t('summary.breakDim', { pct: Math.round(r.break_dim * 100) }));
-  }
-  if (!near(r.background_blur, dr.background_blur)) {
-    push('background', t('summary.bgBlur', { pct: Math.round(r.background_blur * 100) }));
-  }
-  if (r.background_parallax !== dr.background_parallax) {
-    push('background', t('summary.parallax'));
-  }
-  if (r.kiai_flash !== dr.kiai_flash) {
-    push('background', t('summary.kiaiFlash'));
-  }
+  // Background & objects
+  if (!near(r.background_dim, dr.background_dim)) push('objects', t('summary.bgDim', { pct: pct(r.background_dim) }), true);
+  flag('objects', r.undim_in_breaks !== dr.undim_in_breaks, 'summary.noUndim');
+  if (!near(r.break_dim, dr.break_dim)) push('objects', t('summary.breakDim', { pct: pct(r.break_dim) }), true);
+  if (!near(r.background_blur, dr.background_blur)) push('objects', t('summary.bgBlur', { pct: pct(r.background_blur) }), true);
+  flag('objects', r.background_parallax !== dr.background_parallax, 'summary.parallax');
+  flag('objects', r.kiai_flash !== dr.kiai_flash, 'summary.kiaiFlash');
+  flag('objects', r.approach_circles !== dr.approach_circles, 'summary.noApproach');
+  flag('objects', r.combo_numbers !== dr.combo_numbers, 'summary.noComboNums');
+  flag('objects', r.slider_snaking_in !== dr.slider_snaking_in, 'summary.noSnakingIn');
+  flag('objects', r.slider_snaking_out !== dr.slider_snaking_out, 'summary.snakingOut');
+  flag('objects', r.follow_points !== dr.follow_points, 'summary.noFollow');
+  flag('objects', r.hit_lighting !== dr.hit_lighting, 'summary.hitLighting');
+  flag('objects', r.beatmap_colors !== dr.beatmap_colors, 'summary.skinColors');
+  if (r.combo_colors.length > 0) push('objects', t('summary.customColors', { n: r.combo_colors.length }), true);
+  flag('objects', r.objects_rainbow !== dr.objects_rainbow, 'summary.objectsRainbow');
+  flag('objects', r.objects_flash_to_beat !== dr.objects_flash_to_beat, 'summary.flashBeat');
+  flag('objects', r.hit_judgments !== dr.hit_judgments, 'summary.noJudgments');
+  flag('objects', r.hide_300s !== dr.hide_300s, 'summary.hide300s');
+  flag('objects', r.show_slider_breaks !== dr.show_slider_breaks, 'summary.sliderBreaks');
+  if (!near(r.playfield_scale, dr.playfield_scale)) push('objects', t('summary.playfieldScale', { val: x2(r.playfield_scale) }), true);
+  flag('objects', r.playfield_borders !== dr.playfield_borders, 'summary.playfieldBorders');
 
   // Cursor
-  if (!near(r.cursor_size, dr.cursor_size)) {
-    push('cursor', t('summary.cursorSize', { val: r.cursor_size.toFixed(2) }));
-  }
-  if (r.cursor_trail !== dr.cursor_trail) {
-    push('cursor', t('summary.noCursorTrail'));
-  }
-  if (!near(r.cursor_trail_length, dr.cursor_trail_length)) {
-    push('cursor', t('summary.trailLen', { val: r.cursor_trail_length.toFixed(2) }));
-  }
-  if (r.cursor_trail_glow !== dr.cursor_trail_glow) {
-    push('cursor', t('summary.trailGlow'));
-  }
-  if (r.cursor_rainbow !== dr.cursor_rainbow) {
-    push('cursor', t('summary.cursorRainbow'));
-  }
-  if (r.cursor_ripples !== dr.cursor_ripples) {
-    push('cursor', t('summary.cursorRipples'));
-  }
-  if (r.cursor_scale_to_cs !== dr.cursor_scale_to_cs) {
-    push('cursor', t('summary.cursorCs'));
-  }
-  if (r.skin_cursor !== dr.skin_cursor) {
-    push('cursor', t('summary.builtinCursor'));
-  }
-
-  // Hit objects
-  if (r.approach_circles !== dr.approach_circles) push('objects', t('summary.noApproach'));
-  if (r.combo_numbers !== dr.combo_numbers) push('objects', t('summary.noComboNums'));
-  if (r.slider_snaking_in !== dr.slider_snaking_in) push('objects', t('summary.noSnakingIn'));
-  if (r.slider_snaking_out !== dr.slider_snaking_out) push('objects', t('summary.snakingOut'));
-  if (r.follow_points !== dr.follow_points) push('objects', t('summary.noFollow'));
-  if (r.hit_lighting !== dr.hit_lighting) push('objects', t('summary.hitLighting'));
-  if (r.beatmap_colors !== dr.beatmap_colors) push('objects', t('summary.skinColors'));
-  if (r.combo_colors.length > 0) push('objects', t('summary.customColors', { n: r.combo_colors.length }));
-  if (r.objects_rainbow !== dr.objects_rainbow) push('objects', t('summary.objectsRainbow'));
-  if (r.objects_flash_to_beat !== dr.objects_flash_to_beat) push('objects', t('summary.flashBeat'));
-  if (r.hit_judgments !== dr.hit_judgments) push('objects', t('summary.noJudgments'));
-  if (r.hide_300s !== dr.hide_300s) push('objects', t('summary.hide300s'));
-  if (r.show_slider_breaks !== dr.show_slider_breaks) push('objects', t('summary.sliderBreaks'));
+  flag('cursor', r.skin_cursor !== dr.skin_cursor, 'summary.builtinCursor');
+  if (!near(r.cursor_size, dr.cursor_size)) push('cursor', t('summary.cursorSize', { val: x2(r.cursor_size) }), true);
+  flag('cursor', r.cursor_trail !== dr.cursor_trail, 'summary.noCursorTrail');
+  if (!near(r.cursor_trail_length, dr.cursor_trail_length)) push('cursor', t('summary.trailLen', { val: x2(r.cursor_trail_length) }), true);
+  flag('cursor', r.cursor_trail_glow !== dr.cursor_trail_glow, 'summary.trailGlow');
+  flag('cursor', r.cursor_rainbow !== dr.cursor_rainbow, 'summary.cursorRainbow');
+  flag('cursor', r.cursor_ripples !== dr.cursor_ripples, 'summary.cursorRipples');
+  flag('cursor', r.cursor_scale_to_cs !== dr.cursor_scale_to_cs, 'summary.cursorCs');
 
   // HUD
-  let hudDiffCount = 0;
-  let hudOnCount = 0;
-  for (const key of HUD_KEYS) {
-    if (r.hud[key]) hudOnCount += 1;
-    if (r.hud[key] !== dr.hud[key]) hudDiffCount += 1;
+  const hudOn = HUD_KEYS.filter((k) => r.hud[k]).length;
+  if (HUD_KEYS.some((k) => r.hud[k] !== dr.hud[k])) {
+    if (hudOn === 0) push('hud', t('summary.hudHidden'), true);
+    else if (hudOn === HUD_KEYS.length) push('hud', t('summary.hudAll'), true);
+    else push('hud', t('summary.hudCustom', { on: hudOn, total: HUD_KEYS.length }), true);
   }
-  if (hudDiffCount > 0) {
-    counts.hud += 1;
-    counts.total += 1;
-    if (hudOnCount === 0) {
-      items.push(t('summary.hudHidden'));
-    } else if (hudOnCount === HUD_KEYS.length) {
-      items.push(t('summary.hudAll'));
-    } else {
-      items.push(t('summary.hudCustom', { on: hudOnCount, total: HUD_KEYS.length }));
-    }
-  }
-  if (!near(r.hud_scale, dr.hud_scale)) {
-    push('hud', t('summary.hudScale', { val: r.hud_scale.toFixed(2) }));
-  }
-  if (!near(r.playfield_scale, dr.playfield_scale)) {
-    push('hud', t('summary.playfieldScale', { val: r.playfield_scale.toFixed(2) }));
-  }
-  if (r.playfield_borders !== dr.playfield_borders) {
-    push('hud', t('summary.playfieldBorders'));
-  }
+  if (!near(r.hud_scale, dr.hud_scale)) push('hud', t('summary.hudScale', { val: x2(r.hud_scale) }), true);
 
-  // Effects
-  if (r.motion_blur !== dr.motion_blur) {
-    push('effects', t('summary.motionBlur', { n: r.motion_blur }));
+  // Audio
+  if (!near(a.master_volume, da.master_volume)) push('audio', t('summary.masterVol', { pct: pct(a.master_volume) }));
+  if (a.audio_offset_ms !== da.audio_offset_ms) {
+    const ms = a.audio_offset_ms > 0 ? `+${a.audio_offset_ms}` : String(a.audio_offset_ms);
+    push('audio', t('summary.audioOffset', { ms }));
   }
-  if (!near(r.results_screen_s, dr.results_screen_s)) {
-    push('effects', t('summary.resultsScreen', { s: r.results_screen_s }));
-  }
-  if (cur.skip_intro !== def.skip_intro) {
-    push('effects', t('summary.keepIntro'));
-  }
+  flag('audio', a.use_beatmap_hitsounds !== da.use_beatmap_hitsounds, 'summary.skinHitsounds', false);
+  flag('audio', a.combo_break_sound !== da.combo_break_sound, 'summary.noComboBreak', false);
+  flag('audio', a.slider_slide_sounds !== da.slider_slide_sounds, 'summary.sliderSlide', false);
+  flag('audio', a.spinner_sounds !== da.spinner_sounds, 'summary.noSpinner', false);
+  flag('audio', a.nightcore_beats !== da.nightcore_beats, 'summary.noNightcore', false);
+  flag('audio', a.keep_pitch_on_rate_change !== da.keep_pitch_on_rate_change, 'summary.pitchShift', false);
+
+  // Video & encoding
+  flag('video', cur.skip_intro !== def.skip_intro, 'summary.keepIntro', false);
+  if (r.results_screen_s !== dr.results_screen_s) push('video', t('summary.resultsScreen', { s: r.results_screen_s }), true);
+  if (r.motion_blur !== dr.motion_blur) push('video', t('summary.motionBlur', { n: r.motion_blur }), true);
+  if (cur.codec !== def.codec) push('video', t(`options.codec.${cur.codec}`));
+  if (cur.quality !== def.quality) push('video', t(`summary.quality.${cur.quality}`));
+  flag('video', cur.hardware_encoding !== def.hardware_encoding, 'summary.swEncode', false);
 
   return {
+    total: items.length,
     counts,
     items,
     presetId: detectActivePreset(cur),

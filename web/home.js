@@ -1,12 +1,14 @@
 /**
  * Home page (`index.html`) controller:
  * - Replay upload (.osr drag & drop / picker) or link input
- * - Skin library picker + custom .osk upload
- * - Render options with localStorage persistence & collapsed advanced panel
+ * - The hero preview: the frame our renderer draws with the selected skin,
+ *   captioned with the output size and fps
+ * - Skin gallery + custom .osk upload, render settings (settings-panel.js),
+ *   both saved in localStorage
  * - `beatmap_not_found` -> .osz upload and resubmit flow
- * - Live render progress card with the video playing while it renders
- *   (progressive playback) -> redirects to `/v/{id}` when done, unless watching
- * - Recent finished renders grid with pagination
+ * - Live render progress with the video playing while it renders
+ *   (progressive playback) -> opens `/v/{id}` when done, unless watching
+ * - Recent finished renders with pagination
  */
 
 import {
@@ -18,7 +20,7 @@ import {
   fetchSkins,
   fetchStats,
 } from '/static/api.js';
-import { formatApiError, t } from '/static/i18n.js';
+import { applyStaticStrings, formatApiError, setupLangSwitch, t } from '/static/i18n.js';
 import {
   loadPreferences,
   normalizeOptions,
@@ -33,10 +35,9 @@ import {
   formatBeatmapHeading,
   formatBytes,
   formatDuration,
+  formatNumber,
   formatPp,
   formatRelativeTime,
-  formatResolutionShort,
-  formatStars,
   normalizeGrade,
 } from '/static/format.js';
 import { mountProgressCard } from '/static/progress.js';
@@ -52,6 +53,7 @@ const state = {
   submitting: false,
   needBeatmap: false,
   activeProgress: null,
+  activeRenderId: null,
   recentItems: [],
   recentExhausted: false,
   recentLoading: false,
@@ -61,28 +63,11 @@ function qs(selector) {
   return document.querySelector(selector);
 }
 
-function applyStaticStrings() {
-  for (const node of document.querySelectorAll('[data-i18n]')) {
-    node.textContent = t(node.dataset.i18n);
-  }
-  for (const node of document.querySelectorAll('[data-i18n-placeholder]')) {
-    node.placeholder = t(node.dataset.i18nPlaceholder);
-  }
-  for (const node of document.querySelectorAll('[data-i18n-aria]')) {
-    node.setAttribute('aria-label', t(node.dataset.i18nAria));
-  }
-}
-
 function showFormError(message) {
   const box = qs('#form-error');
   if (!box) return;
-  if (!message) {
-    box.hidden = true;
-    box.textContent = '';
-  } else {
-    box.textContent = message;
-    box.hidden = false;
-  }
+  box.textContent = message || '';
+  box.hidden = !message;
 }
 
 function setSkinFeedback(message, isError = false) {
@@ -94,11 +79,11 @@ function setSkinFeedback(message, isError = false) {
     return;
   }
   note.textContent = message;
-  note.className = isError ? 'field-feedback is-error' : 'field-feedback is-success';
+  note.className = isError ? 'field-feedback is-error' : 'field-feedback';
   note.hidden = false;
 }
 
-/* ─────────────────────────── Header stats ─────────────────────────── */
+/* ─────────────────────────── Header ─────────────────────────── */
 
 async function loadHeaderStats() {
   const host = qs('#header-stats');
@@ -107,24 +92,51 @@ async function loadHeaderStats() {
     const stats = await fetchStats();
     if (!stats || typeof stats.renders_total !== 'number') return;
     clearChildren(host);
-    host.appendChild(el('span', { class: 'stat-chip' }, t('nav.statsTotal', { count: stats.renders_total.toLocaleString('en-US') })));
+    const parts = [t('nav.statsTotal', { count: formatNumber(stats.renders_total) })];
+    if (stats.renders_queued > 0) parts.push(t('nav.statsQueued', { count: formatNumber(stats.renders_queued) }));
+    host.appendChild(el('span', null, parts.join(' · ')));
     if (stats.renders_running > 0) {
       host.appendChild(
         el(
           'span',
-          { class: 'stat-chip is-accent' },
+          { class: 'header-live' },
           el('span', { class: 'live-dot', 'aria-hidden': 'true' }),
-          t('nav.statsRunning', { count: stats.renders_running }),
+          t('nav.statsRunning', { count: formatNumber(stats.renders_running) }),
         ),
       );
-    }
-    if (stats.renders_queued > 0) {
-      host.appendChild(el('span', { class: 'stat-chip' }, t('nav.statsQueued', { count: stats.renders_queued })));
     }
     host.hidden = false;
   } catch {
     // Non-critical; keep hidden if unavailable.
   }
+}
+
+/* ─────────────────────────── Hero preview ─────────────────────────── */
+
+function updatePreview() {
+  const img = qs('#preview-img');
+  const skinEl = qs('#preview-skin');
+  const specEl = qs('#preview-spec');
+  const r = state.prefs.options.render;
+  specEl.textContent = t('preview.spec', { w: r.width, h: r.height, fps: r.fps });
+
+  const gallery = state.skinGallery;
+  const skin = gallery?.getSkin(state.prefs.skin_id);
+  if (!skin) return;
+  const fallback = gallery.getSkin('default');
+  const shown = skin.preview_url ? skin : fallback?.preview_url ? fallback : null;
+  skinEl.textContent = shown === skin
+    ? t('preview.skin', { name: skin.name })
+    : t('preview.fallback', { name: skin.name });
+  if (!shown) {
+    img.hidden = true;
+    return;
+  }
+  if (img.getAttribute('src') !== shown.preview_url) {
+    img.src = shown.preview_url;
+  }
+  img.alt = t('preview.alt', { name: shown.name });
+  img.hidden = false;
 }
 
 /* ─────────────────────────── Replay input ─────────────────────────── */
@@ -133,16 +145,14 @@ function updateDropzoneUI() {
   const zone = qs('#replay-dropzone');
   const emptyView = qs('#dropzone-empty');
   const fileView = qs('#dropzone-file');
-  const fileNameEl = qs('#dropzone-filename');
-  const fileSizeEl = qs('#dropzone-filesize');
   const urlInput = qs('#replay-url');
 
   if (state.replayFile) {
     zone.classList.add('has-file');
     emptyView.hidden = true;
     fileView.hidden = false;
-    fileNameEl.textContent = state.replayFile.name;
-    fileSizeEl.textContent = formatBytes(state.replayFile.size);
+    qs('#dropzone-filename').textContent = state.replayFile.name;
+    qs('#dropzone-filesize').textContent = formatBytes(state.replayFile.size);
     if (urlInput.value.trim()) {
       urlInput.value = '';
     }
@@ -169,41 +179,12 @@ function selectReplayFile(file) {
   updateDropzoneUI();
 }
 
-function setupDropzone() {
-  const zone = qs('#replay-dropzone');
-  const input = qs('#replay-file-input');
-  const clearBtn = qs('#clear-replay-btn');
-  const urlInput = qs('#replay-url');
-
-  const openPicker = () => input.click();
-
-  zone.addEventListener('click', (ev) => {
-    if (ev.target.closest('#clear-replay-btn')) return;
-    openPicker();
-  });
-
-  zone.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' || ev.key === ' ') {
-      ev.preventDefault();
-      openPicker();
-    }
-  });
-
-  input.addEventListener('change', () => {
-    const file = input.files && input.files[0];
-    if (file) selectReplayFile(file);
-    input.value = '';
-  });
-
-  clearBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    selectReplayFile(null);
-  });
-
-  let dragDepth = 0;
+/** Drag and drop on `zone`, handing the first file to `onFile`. */
+function bindDrop(zone, onFile) {
+  let depth = 0;
   zone.addEventListener('dragenter', (ev) => {
     ev.preventDefault();
-    dragDepth += 1;
+    depth += 1;
     zone.classList.add('is-dragover');
   });
   zone.addEventListener('dragover', (ev) => {
@@ -211,16 +192,44 @@ function setupDropzone() {
     ev.dataTransfer.dropEffect = 'copy';
   });
   zone.addEventListener('dragleave', () => {
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) zone.classList.remove('is-dragover');
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) zone.classList.remove('is-dragover');
   });
   zone.addEventListener('drop', (ev) => {
     ev.preventDefault();
-    dragDepth = 0;
+    depth = 0;
     zone.classList.remove('is-dragover');
     const file = ev.dataTransfer?.files?.[0];
-    if (file) selectReplayFile(file);
+    if (file) onFile(file);
   });
+}
+
+function setupDropzone() {
+  const zone = qs('#replay-dropzone');
+  const input = qs('#replay-file-input');
+  const urlInput = qs('#replay-url');
+
+  zone.addEventListener('click', (ev) => {
+    if (ev.target.closest('#clear-replay-btn')) return;
+    input.click();
+  });
+  zone.addEventListener('keydown', (ev) => {
+    if (ev.target !== zone) return;
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      input.click();
+    }
+  });
+  input.addEventListener('change', () => {
+    const file = input.files && input.files[0];
+    if (file) selectReplayFile(file);
+    input.value = '';
+  });
+  qs('#clear-replay-btn').addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    selectReplayFile(null);
+  });
+  bindDrop(zone, selectReplayFile);
 
   urlInput.addEventListener('input', () => {
     if (urlInput.value.trim() && state.replayFile) {
@@ -234,18 +243,14 @@ function setupDropzone() {
 
 /* ─────────────────────────── .osz prompt ─────────────────────────── */
 
-function showBeatmapPrompt(serverMessage) {
+function showBeatmapPrompt() {
   state.needBeatmap = true;
   state.beatmapFile = null;
   const panel = qs('#osz-panel');
-  const desc = qs('#osz-description');
-  const nameEl = qs('#osz-filename');
-  const retryBtn = qs('#osz-retry-btn');
-
-  desc.textContent = serverMessage || t('osz.description');
-  nameEl.hidden = true;
-  nameEl.textContent = '';
-  retryBtn.disabled = false;
+  qs('#osz-description').textContent = t('osz.description');
+  qs('#osz-filename').textContent = t('osz.dropTitle');
+  qs('#osz-dropzone').classList.remove('has-file');
+  qs('#osz-retry-btn').disabled = false;
   panel.hidden = false;
   panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -259,26 +264,19 @@ function hideBeatmapPrompt() {
 
 function selectBeatmapFile(file) {
   showFormError(null);
-  const nameEl = qs('#osz-filename');
-  if (!file) {
-    state.beatmapFile = null;
-    nameEl.hidden = true;
-    return;
-  }
+  if (!file) return;
   if (file.size > MAX_BEATMAP_BYTES) {
     showFormError(t('upload.validationOszTooLarge', { size: formatBytes(file.size) }));
     return;
   }
   state.beatmapFile = file;
-  nameEl.textContent = `${file.name} (${formatBytes(file.size)})`;
-  nameEl.hidden = false;
+  qs('#osz-filename').textContent = `${file.name} · ${formatBytes(file.size)}`;
+  qs('#osz-dropzone').classList.add('has-file');
 }
 
 function setupBeatmapPrompt() {
   const dropzone = qs('#osz-dropzone');
   const input = qs('#osz-file-input');
-  const retryBtn = qs('#osz-retry-btn');
-  const cancelBtn = qs('#osz-cancel-btn');
 
   dropzone.addEventListener('click', () => input.click());
   dropzone.addEventListener('keydown', (ev) => {
@@ -292,36 +290,22 @@ function setupBeatmapPrompt() {
     if (file) selectBeatmapFile(file);
     input.value = '';
   });
+  bindDrop(dropzone, selectBeatmapFile);
 
-  dropzone.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
-    dropzone.classList.add('is-dragover');
-  });
-  dropzone.addEventListener('dragleave', () => {
-    dropzone.classList.remove('is-dragover');
-  });
-  dropzone.addEventListener('drop', (ev) => {
-    ev.preventDefault();
-    dropzone.classList.remove('is-dragover');
-    const file = ev.dataTransfer?.files?.[0];
-    if (file) selectBeatmapFile(file);
-  });
-
-  retryBtn.addEventListener('click', () => {
+  qs('#osz-retry-btn').addEventListener('click', () => {
     if (!state.beatmapFile) {
       showFormError(t('osz.needFile'));
       return;
     }
     submitRender();
   });
-
-  cancelBtn.addEventListener('click', () => {
+  qs('#osz-cancel-btn').addEventListener('click', () => {
     hideBeatmapPrompt();
     showFormError(null);
   });
 }
 
-/* ─────────────────────────── Skin gallery ─────────────────────────── */
+/* ─────────────────────────── Skins & settings ─────────────────────────── */
 
 function setupSkinGallery() {
   state.skinGallery = createSkinGallery(qs('#skin-gallery'), {
@@ -329,60 +313,51 @@ function setupSkinGallery() {
     onSelect: (skinId) => {
       state.prefs.skin_id = skinId || 'default';
       savePreferences(state.prefs);
+      updatePreview();
     },
     onFeedback: (message, isError) => setSkinFeedback(message, isError),
   });
 }
 
 async function loadSkins() {
+  let skins = [];
   try {
-    const skins = await fetchSkins();
-    state.skinGallery?.setSkins(skins);
+    skins = await fetchSkins();
   } catch {
-    state.skinGallery?.setSkins([
-      {
-        id: 'default',
-        name: t('skin.defaultName'),
-        author: 'osu-replay',
-        source: 'builtin',
-        preview_url: null,
-        popularity: null,
-        tags: [],
-      },
-    ]);
+    // The gallery falls back to the built-in skin.
   }
+  state.skinGallery?.setSkins(skins);
+  updatePreview();
 }
 
-/* ─────────────────────────── Settings panel ─────────────────────────── */
-
 function setupSettings() {
-  state.settingsPanel = createSettingsPanel(qs('#settings-panel'), {
+  state.settingsPanel = createSettingsPanel(qs('#upload-form'), {
     getOptions: () => state.prefs.options,
     setOptions: (nextOptions) => {
       state.prefs.options = normalizeOptions(nextOptions);
       savePreferences(state.prefs);
     },
+    onChange: updatePreview,
   });
 }
 
-/* ─────────────────────────── Submit & Progress ─────────────────────────── */
+/* ─────────────────────────── Submit & progress ─────────────────────────── */
 
 function setSubmitting(submitting) {
   state.submitting = submitting;
   const submitBtn = qs('#submit-btn');
-  const retryBtn = qs('#osz-retry-btn');
   submitBtn.disabled = submitting;
   submitBtn.textContent = submitting ? t('upload.submitting') : t('upload.submit');
-  if (retryBtn) {
-    retryBtn.disabled = submitting;
-  }
+  const retryBtn = qs('#osz-retry-btn');
+  if (retryBtn) retryBtn.disabled = submitting;
 }
 
 function showLiveProgress(renderId, shareUrl) {
-  const formCard = qs('#workbench-card');
+  const form = qs('#upload-form');
   const progressHost = qs('#progress-host');
-  formCard.hidden = true;
+  form.hidden = true;
   progressHost.hidden = false;
+  state.activeRenderId = renderId;
 
   if (state.activeProgress) {
     state.activeProgress.destroy();
@@ -406,15 +381,16 @@ function showLiveProgress(renderId, shareUrl) {
         state.activeProgress.destroy();
         state.activeProgress = null;
       }
+      state.activeRenderId = null;
       clearChildren(progressHost);
       progressHost.hidden = true;
-      formCard.hidden = false;
+      form.hidden = false;
       hideBeatmapPrompt();
       showFormError(null);
     },
   });
 
-  progressHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 async function submitRender() {
@@ -426,12 +402,9 @@ async function submitRender() {
     showFormError(t('upload.validationNeedInput'));
     return;
   }
-
-  if (!state.replayFile && replayUrl) {
-    if (!/^https?:\/\/\S+/i.test(replayUrl)) {
-      showFormError(t('upload.validationBadUrl'));
-      return;
-    }
+  if (!state.replayFile && !/^https?:\/\/\S+/i.test(replayUrl)) {
+    showFormError(t('upload.validationBadUrl'));
+    return;
   }
 
   setSubmitting(true);
@@ -447,7 +420,7 @@ async function submitRender() {
     showLiveProgress(res.id, res.share_url);
   } catch (err) {
     if (err instanceof ApiError && err.code === 'beatmap_not_found') {
-      showBeatmapPrompt(err.message);
+      showBeatmapPrompt();
     } else {
       showFormError(formatApiError(err));
     }
@@ -471,80 +444,65 @@ function buildRenderCard(item) {
   const replay = item.replay || {};
   const result = item.result || {};
   const grade = normalizeGrade(result.grade);
-  const starsText = formatStars(beatmap.stars);
-  const resText = formatResolutionShort(result.width, result.height, result.fps);
+  const heading = formatBeatmapHeading(beatmap);
   const durText = typeof result.video_duration_s === 'number' ? formatDuration(result.video_duration_s) : '';
 
   const img = el('img', {
     class: 'recent-thumb-img',
     src: item.thumbnail_url || `/media/${encodeURIComponent(item.id)}.jpg`,
-    alt: formatBeatmapHeading(beatmap) || 'Rendered replay thumbnail',
+    alt: heading ? t('recent.thumbAlt', { map: heading }) : '',
     loading: 'lazy',
     decoding: 'async',
+    width: '640',
+    height: '360',
   });
   img.addEventListener('error', () => {
     img.hidden = true;
   });
 
-  const thumbBadgesTop = el(
-    'div',
-    { class: 'thumb-overlay-top' },
-    resText ? el('span', { class: 'thumb-pill mono' }, resText) : null,
-    grade ? el('span', { class: `grade-badge grade-sm ${grade.cls}`, title: grade.title }, grade.label) : null,
-  );
-
-  const thumbBadgesBottom = el(
-    'div',
-    { class: 'thumb-overlay-bottom' },
-    starsText ? el('span', { class: 'thumb-pill thumb-pill-star mono' }, starsText) : null,
-    durText ? el('span', { class: 'thumb-pill mono' }, durText) : null,
-  );
-
   const thumb = el(
     'div',
     { class: 'recent-thumb' },
     img,
-    el('div', { class: 'thumb-scrim', 'aria-hidden': 'true' }),
-    thumbBadgesTop,
-    thumbBadgesBottom,
+    durText ? el('span', { class: 'thumb-time mono' }, durText) : null,
   );
 
   const mods = Array.isArray(replay.mods) ? replay.mods : [];
   const accuracy = typeof result.stats?.accuracy === 'number' ? result.stats.accuracy : replay.accuracy;
-
   const titleLine = beatmap.title
     ? (beatmap.version ? `${beatmap.title} [${beatmap.version}]` : beatmap.title)
     : (replay.player_name || item.id);
 
-  const artistLine = beatmap.artist || '';
+  const who = [replay.player_name || t('recent.unknownPlayer')];
+  if (mods.length > 0) who.push(mods.join(''));
 
-  const metaStats = el(
-    'div',
-    { class: 'recent-stats mono' },
-    typeof result.pp === 'number' ? el('span', { class: 'recent-pp' }, formatPp(result.pp)) : null,
-    typeof accuracy === 'number' ? el('span', null, formatAccuracy(accuracy)) : null,
-    item.created_at ? el('span', { class: 'recent-time' }, formatRelativeTime(item.created_at)) : null,
+  const figures = [];
+  if (typeof result.pp === 'number') figures.push(el('span', { class: 'recent-pp' }, formatPp(result.pp)));
+  if (typeof accuracy === 'number') figures.push(el('span', null, formatAccuracy(accuracy)));
+
+  return el(
+    'a',
+    { class: 'recent-card', href },
+    thumb,
+    el(
+      'div',
+      { class: 'recent-body' },
+      el(
+        'div',
+        { class: 'recent-title-row' },
+        el('h3', { class: 'recent-title', title: heading || titleLine }, titleLine),
+        grade ? el('span', { class: `grade grade-sm ${grade.cls}`, title: t('share.grade', { grade: grade.title }) }, grade.label) : null,
+      ),
+      beatmap.artist ? el('p', { class: 'recent-artist' }, beatmap.artist) : null,
+      el(
+        'p',
+        { class: 'recent-meta' },
+        el('span', { class: 'recent-player' }, who.join(' · ')),
+        item.created_at ? el('span', { class: 'recent-time' }, formatRelativeTime(item.created_at)) : null,
+      ),
+      figures.length > 0 ? el('p', { class: 'recent-figures mono' }, ...figures) : null,
+    ),
   );
-
-  const playerRow = el(
-    'div',
-    { class: 'recent-player-row' },
-    el('span', { class: 'recent-player' }, replay.player_name || 'Unknown'),
-    mods.length > 0
-      ? el('span', { class: 'mod-list mod-list-compact' }, ...mods.slice(0, 4).map((m) => el('span', { class: 'mod-chip mod-chip-xs' }, m)))
-      : null,
-  );
-
-  const body = el(
-    'div',
-    { class: 'recent-body' },
-    el('h3', { class: 'recent-title', title: formatBeatmapHeading(beatmap) || titleLine }, titleLine),
-    artistLine ? el('p', { class: 'recent-artist' }, artistLine) : null,
-    playerRow,
-    metaStats,
-  );
-
-  return el('a', { class: 'recent-card', href }, thumb, body);
 }
 
 async function loadRecentRenders({ append = false } = {}) {
@@ -558,9 +516,9 @@ async function loadRecentRenders({ append = false } = {}) {
     state.recentItems = [];
     state.recentExhausted = false;
     clearChildren(grid);
-    statusEl.hidden = false;
     clearChildren(statusEl);
-    statusEl.appendChild(el('span', { class: 'muted' }, t('recent.loading')));
+    statusEl.appendChild(el('p', { class: 'empty-state' }, t('recent.loading')));
+    statusEl.hidden = false;
     loadMoreBtn.hidden = true;
   } else {
     loadMoreBtn.disabled = true;
@@ -571,9 +529,7 @@ async function loadRecentRenders({ append = false } = {}) {
     const oldest = append && state.recentItems.length > 0
       ? state.recentItems[state.recentItems.length - 1].created_at
       : null;
-
     const batch = await fetchRecentRenders({ limit: RECENT_PAGE_SIZE, before: oldest });
-
     if (batch.length < RECENT_PAGE_SIZE) {
       state.recentExhausted = true;
     }
@@ -595,7 +551,6 @@ async function loadRecentRenders({ append = false } = {}) {
     } else {
       statusEl.hidden = true;
     }
-
     loadMoreBtn.hidden = state.recentExhausted || added === 0;
   } catch {
     if (!append) {
@@ -605,7 +560,7 @@ async function loadRecentRenders({ append = false } = {}) {
           'div',
           { class: 'empty-state' },
           el('p', null, t('recent.error')),
-          el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onClick: () => loadRecentRenders({ append: false }) }, t('recent.retry')),
+          el('button', { type: 'button', class: 'btn btn-quiet btn-sm', onClick: () => loadRecentRenders({ append: false }) }, t('recent.retry')),
         ),
       );
       statusEl.hidden = false;
@@ -627,12 +582,17 @@ function setupRecentSection() {
 
 function init() {
   applyStaticStrings();
+  // Switching language reloads the page; a render in progress goes on on its share page.
+  setupLangSwitch(qs('#lang-switch'), () => (
+    state.activeRenderId ? `/v/${encodeURIComponent(state.activeRenderId)}` : null
+  ));
   setupDropzone();
   setupBeatmapPrompt();
   setupSkinGallery();
   setupSettings();
   setupFormSubmit();
   setupRecentSection();
+  updatePreview();
   loadSkins();
   loadHeaderStats();
   loadRecentRenders({ append: false });

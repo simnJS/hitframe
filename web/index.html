@@ -3,668 +3,184 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b0b10">
-  <meta name="description" content="Free, anonymous osu!standard replay renderer. Drop an .osr file or paste a score link and render up to 4K 240 fps with any skin.">
-  <title>osu-replay — Free osu! replay renderer</title>
+  <meta name="theme-color" content="#141415">
+  <meta name="description" content="Free osu!standard replay renderer. Drop an .osr file or paste a score link and get an MP4 and a page to share it, up to 4K at 240 fps, with any skin.">
+  <title>osu-replay · osu! replays to video</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="preload" href="/static/vendor/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/styles.css">
   <script type="module" src="/static/home.js"></script>
 </head>
 <body>
-  <div class="ambient-bg" aria-hidden="true"></div>
-
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="/">
-        <img class="brand-logo" src="/static/logo.svg" alt="" width="34" height="34">
-        <span class="brand-text">
-          <span class="brand-name" data-i18n="brand.name">osu-replay</span>
-        </span>
+        <img class="brand-logo" src="/static/logo.svg" alt="" width="24" height="24">
+        <span class="brand-name" data-i18n="brand.name">osu-replay</span>
       </a>
-      <div class="header-right">
-        <div id="header-stats" class="header-stats" hidden aria-label="Server activity"></div>
+      <nav class="header-nav" data-i18n-aria="nav.label" aria-label="Site">
+        <span id="header-stats" class="header-stats" hidden></span>
         <a class="nav-link" href="#recent-section" data-i18n="nav.recent">Recent renders</a>
-      </div>
+        <button id="lang-switch" type="button" class="nav-link lang-switch"></button>
+      </nav>
     </div>
   </header>
 
   <main class="container main-content">
-    <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-badge" data-i18n="hero.badge">Free · No account · No watermark · Up to 4K 240 fps</div>
-      <h1 id="hero-title" class="hero-title" data-i18n="hero.title">Turn any osu! replay into crisp video</h1>
-      <p class="hero-subtitle" data-i18n="hero.subtitle">Drop an .osr file or paste an osu! score link. Every resolution, framerate, codec, and custom skin is open to everyone.</p>
-    </section>
+    <div id="progress-host" class="stage-layout progress-host" hidden></div>
 
-    <div id="progress-host" class="progress-host" hidden></div>
+    <form id="upload-form" class="workbench" novalidate>
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <h1 id="hero-title" class="hero-title" data-i18n="hero.title">Turn your osu! replays into videos</h1>
+          <p class="hero-sub" data-i18n="hero.subtitle">Drop an .osr file or paste a score link. You get an MP4 and a page to share it.</p>
 
-    <section id="workbench-card" class="card workbench-card" aria-label="Replay upload and options">
-      <form id="upload-form" novalidate>
-        <!-- Dropzone -->
-        <div
-          id="replay-dropzone"
-          class="dropzone"
-          role="button"
-          tabindex="0"
-          aria-describedby="dropzone-hint"
-        >
-          <input id="replay-file-input" type="file" accept=".osr" hidden>
-
-          <div id="dropzone-empty" class="dropzone-body">
-            <div class="dropzone-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 16V4m0 0-4 4m4-4 4 4"/>
-                <path d="M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/>
-              </svg>
+          <div id="replay-dropzone" class="dropzone" role="button" tabindex="0" aria-describedby="dropzone-hint">
+            <input id="replay-file-input" type="file" accept=".osr" hidden>
+            <div id="dropzone-empty" class="dropzone-body">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+              <span class="dropzone-text">
+                <span class="dropzone-title" data-i18n="upload.dropTitle">Drop your .osr replay</span>
+                <span id="dropzone-hint" class="dropzone-sub" data-i18n="upload.dropSubtitle">or click to choose a file · osu!standard · up to 10 MB</span>
+              </span>
             </div>
-            <p class="dropzone-title" data-i18n="upload.dropTitle">Drop your .osr replay here</p>
-            <p id="dropzone-hint" class="dropzone-sub" data-i18n="upload.dropSubtitle">or click to browse · osu!standard · max 10 MB</p>
+            <div id="dropzone-file" class="dropzone-body" hidden>
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+              <span class="dropzone-text">
+                <span id="dropzone-filename" class="dropzone-title"></span>
+                <span id="dropzone-filesize" class="dropzone-sub mono"></span>
+              </span>
+              <button id="clear-replay-btn" type="button" class="text-btn" data-i18n="upload.clearFile">Remove</button>
+            </div>
           </div>
 
-          <div id="dropzone-file" class="dropzone-selected" hidden>
-            <div class="file-pill">
-              <span class="file-badge mono">.OSR</span>
-              <div class="file-info">
-                <span id="dropzone-filename" class="file-name"></span>
-                <span id="dropzone-filesize" class="file-size mono"></span>
+          <div class="field">
+            <label class="field-label" for="replay-url" data-i18n="upload.urlLabel">Or paste a score or replay link</label>
+            <input id="replay-url" class="text-input" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+              data-i18n-placeholder="upload.urlPlaceholder" placeholder="https://osu.ppy.sh/scores/…" aria-describedby="replay-url-hint">
+            <p id="replay-url-hint" class="field-hint" data-i18n="upload.urlHint">An osu.ppy.sh score page or a direct link to an .osr file</p>
+          </div>
+
+          <!-- Beatmap .osz fallback (shown on beatmap_not_found) -->
+          <div id="osz-panel" class="osz-panel" hidden>
+            <p class="osz-title" data-i18n="osz.title">We could not find this beatmap</p>
+            <p id="osz-description" class="osz-desc"></p>
+            <div id="osz-dropzone" class="dropzone dropzone-compact" role="button" tabindex="0">
+              <input id="osz-file-input" type="file" accept=".osz,.zip" hidden>
+              <div class="dropzone-body">
+                <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+                <span class="dropzone-text">
+                  <span id="osz-filename" class="dropzone-title" data-i18n="osz.dropTitle">Drop the .osz beatmap</span>
+                  <span class="dropzone-sub" data-i18n="osz.dropSubtitle">or click to choose it · up to 200 MB</span>
+                </span>
               </div>
-              <button
-                id="clear-replay-btn"
-                type="button"
-                class="btn btn-ghost btn-xs"
-                data-i18n="upload.clearFile"
-              >Remove file</button>
+            </div>
+            <div class="osz-actions">
+              <button id="osz-retry-btn" type="button" class="btn btn-primary" data-i18n="osz.retry">Upload and render</button>
+              <button id="osz-cancel-btn" type="button" class="text-btn" data-i18n="osz.cancel">Cancel</button>
             </div>
           </div>
+
+          <p class="hero-facts" data-i18n="hero.facts">Free · No account · No watermark · Up to 4K at 240 fps</p>
         </div>
 
-        <!-- Divider + link input -->
-        <div class="or-divider" aria-hidden="true">
-          <span data-i18n="upload.orDivider">or paste a link</span>
-        </div>
-
-        <div class="field-group">
-          <label class="field-label" for="replay-url" data-i18n="upload.urlLabel">Score or replay link</label>
-          <input
-            id="replay-url"
-            class="text-input"
-            type="url"
-            inputmode="url"
-            autocomplete="off"
-            spellcheck="false"
-            data-i18n-placeholder="upload.urlPlaceholder"
-            placeholder="https://osu.ppy.sh/scores/… or direct .osr URL"
-            aria-describedby="replay-url-hint"
-          >
-          <p id="replay-url-hint" class="field-hint" data-i18n="upload.urlHint">Supports osu.ppy.sh score URLs and direct links to .osr files.</p>
-        </div>
-
-        <!-- Beatmap .osz fallback prompt (shown on beatmap_not_found) -->
-        <div id="osz-panel" class="osz-panel" hidden>
-          <div class="osz-header">
-            <h2 class="osz-title" data-i18n="osz.title">Beatmap not found on mirrors</h2>
-            <p id="osz-description" class="osz-desc" data-i18n="osz.description"></p>
+        <figure class="hero-preview">
+          <div class="preview-frame">
+            <img id="preview-img" class="preview-img" alt="" width="1280" height="720" fetchpriority="high" hidden>
           </div>
-          <div id="osz-dropzone" class="dropzone dropzone-compact" role="button" tabindex="0">
-            <input id="osz-file-input" type="file" accept=".osz,.zip" hidden>
-            <p class="dropzone-title" data-i18n="osz.dropTitle">Drop the .osz beatmap here</p>
-            <p class="dropzone-sub" data-i18n="osz.dropSubtitle">or click to browse · max 200 MB</p>
-            <p id="osz-filename" class="osz-selected-name mono" hidden></p>
-          </div>
-          <div class="osz-actions">
-            <button id="osz-retry-btn" type="button" class="btn btn-primary" data-i18n="osz.retry">Upload .osz &amp; render</button>
-            <button id="osz-cancel-btn" type="button" class="btn btn-ghost" data-i18n="osz.cancel">Dismiss</button>
-          </div>
-        </div>
+          <figcaption class="preview-caption">
+            <span id="preview-skin" class="preview-skin"></span>
+            <span id="preview-spec" class="preview-spec mono"></span>
+          </figcaption>
+        </figure>
+      </section>
 
-        <!-- Skin gallery -->
-        <div class="section-divider"></div>
+      <section class="setup" aria-labelledby="setup-title">
+        <h2 id="setup-title" class="setup-title" data-i18n="setup.title">Render settings</h2>
 
-        <div id="skin-gallery" class="skin-gallery">
-          <div class="skin-gallery-head">
-            <span class="field-label" data-i18n="skin.label">Skin</span>
-            <span id="skin-selected-badge" class="skin-selected-badge" hidden></span>
+        <div id="skin-gallery" class="setup-block skin-gallery">
+          <div class="block-head">
+            <h3 class="block-title" data-i18n="skin.label">Skin</h3>
+            <span id="skin-selected-badge" class="block-meta" hidden></span>
           </div>
-
           <div class="skin-toolbar">
-            <div class="skin-search-wrap">
-              <svg class="skin-search-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="9" cy="9" r="6"/>
-                <path d="m17 17-3.6-3.6"/>
-              </svg>
-              <input
-                id="skin-search"
-                class="text-input skin-search-input"
-                type="search"
-                autocomplete="off"
-                spellcheck="false"
-                data-i18n-placeholder="skin.searchPlaceholder"
-                data-i18n-aria="skin.searchAria"
-                placeholder="Search skins by name, author, or tag…"
-              >
-              <button
-                id="skin-search-clear"
-                type="button"
-                class="skin-search-clear"
-                data-i18n-aria="skin.clearSearch"
-                aria-label="Clear search"
-                hidden
-              >×</button>
+            <div class="search">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="skin-search" class="text-input search-input" type="search" autocomplete="off" spellcheck="false"
+                data-i18n-placeholder="skin.searchPlaceholder" data-i18n-aria="skin.searchAria" placeholder="Search skins">
+              <button id="skin-search-clear" type="button" class="icon-btn search-clear" data-i18n-aria="skin.clearSearch" aria-label="Clear search" hidden>
+                <svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
             </div>
-            <div id="skin-tags" class="skin-tags" role="group" aria-label="Filter skins by tag"></div>
+            <div id="skin-tags" class="tag-row" role="group" data-i18n-aria="skin.tagsAria" aria-label="Filter skins"></div>
           </div>
-
           <input id="skin-file-input" type="file" accept=".osk,.zip" hidden>
           <div id="skin-empty" class="skin-empty" hidden></div>
           <div id="skin-grid" class="skin-grid" aria-live="polite"></div>
-          <div id="skin-gallery-footer" class="skin-gallery-footer" hidden></div>
+          <div id="skin-gallery-footer" class="skin-footer" hidden></div>
           <p id="skin-feedback" class="field-feedback" role="status" aria-live="polite" hidden></p>
         </div>
 
-        <!-- Collapsible full settings panel -->
-        <details id="settings-panel" class="settings-panel">
-          <summary class="settings-summary">
-            <span class="settings-summary-main">
-              <span class="settings-summary-heading">
-                <span data-i18n="settings.toggleTitle">Customise render settings</span>
-                <span id="settings-summary-count" class="settings-count-pill" hidden></span>
-              </span>
-              <span id="settings-summary-line" class="settings-summary-sub"></span>
-            </span>
-            <span class="advanced-chevron" aria-hidden="true"></span>
-          </summary>
-
-          <div class="settings-body">
-            <!-- Presets & reset bar -->
-            <div class="presets-bar">
-              <div class="presets-head">
-                <span class="group-heading" data-i18n="settings.presetsLabel">Presets</span>
-                <button id="reset-options-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="settings.resetDefaults">Reset to defaults</button>
-              </div>
-              <div id="settings-presets" class="presets-grid" role="group" aria-label="Settings presets"></div>
+        <div class="setup-pair">
+          <div class="setup-block">
+            <div class="block-head">
+              <h3 class="block-title" data-i18n="setup.quality">Video quality</h3>
             </div>
-
-            <!-- 1. Video -->
-            <details class="settings-section" data-section="video" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.video">Video</span>
-                  <span id="section-badge-video" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.videoSub">Resolution, framerate, codec, and encoding quality.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="settings-grid-2">
-                  <div class="option-block">
-                    <span class="field-label" id="res-label" data-i18n="options.resolution">Resolution</span>
-                    <div id="resolution-group" class="segmented" role="group" aria-labelledby="res-label"></div>
-                    <p class="opt-help" data-i18n="options.resolutionHelp"></p>
-                  </div>
-
-                  <div class="option-block">
-                    <span class="field-label" id="fps-label" data-i18n="options.fps">Framerate</span>
-                    <div id="fps-group" class="segmented" role="group" aria-labelledby="fps-label"></div>
-                    <p class="opt-help" data-i18n="options.fpsHelp"></p>
-                  </div>
-                </div>
-
-                <div class="settings-grid-2">
-                  <div class="field-group">
-                    <label class="field-label" for="opt-codec" data-i18n="options.codec">Codec</label>
-                    <select id="opt-codec" class="select-input"></select>
-                    <p class="opt-help" data-i18n="options.codecHelp"></p>
-                  </div>
-
-                  <div class="field-group">
-                    <label class="field-label" for="opt-quality" data-i18n="options.quality">Quality</label>
-                    <select id="opt-quality" class="select-input"></select>
-                    <p class="opt-help" data-i18n="options.qualityHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-hw-encoding" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.hardwareEncoding">Hardware GPU encoding</span>
-                      <span class="opt-help" data-i18n="options.hardwareEncodingHelp"></span>
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <!-- 2. Audio (extensible section for upcoming audio options) -->
-            <details class="settings-section" data-section="audio" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.audio">Audio</span>
-                  <span id="section-badge-audio" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.audioSub">Music and gameplay hitsound levels.</span>
-              </summary>
-
-              <div class="settings-section-body" id="audio-settings-body">
-                <div class="settings-grid-2">
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-music-vol" data-i18n="options.musicVolume">Music volume</label>
-                      <output id="val-music-vol" class="slider-value mono" for="opt-music-vol">60%</output>
-                    </div>
-                    <input id="opt-music-vol" class="range-input" type="range" min="0" max="100" step="5" value="60">
-                    <p class="opt-help" data-i18n="options.musicVolumeHelp"></p>
-                  </div>
-
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-hitsound-vol" data-i18n="options.hitsoundVolume">Hitsound volume</label>
-                      <output id="val-hitsound-vol" class="slider-value mono" for="opt-hitsound-vol">60%</output>
-                    </div>
-                    <input id="opt-hitsound-vol" class="range-input" type="range" min="0" max="100" step="5" value="60">
-                    <p class="opt-help" data-i18n="options.hitsoundVolumeHelp"></p>
-                  </div>
-                </div>
-              </div>
-            </details>
-
-            <!-- 3. Background -->
-            <details class="settings-section" data-section="background" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.background">Background</span>
-                  <span id="section-badge-background" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.backgroundSub">Dimming, breaks, blur, and beatmap background motion.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="settings-grid-3">
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-bg-dim" data-i18n="options.backgroundDim">Background dim</label>
-                      <output id="val-bg-dim" class="slider-value mono" for="opt-bg-dim">80%</output>
-                    </div>
-                    <input id="opt-bg-dim" class="range-input" type="range" min="0" max="100" step="5" value="80">
-                    <p class="opt-help" data-i18n="options.backgroundDimHelp"></p>
-                  </div>
-
-                  <div id="field-break-dim" class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-break-dim" data-i18n="options.breakDim">Break dim</label>
-                      <output id="val-break-dim" class="slider-value mono" for="opt-break-dim">50%</output>
-                    </div>
-                    <input id="opt-break-dim" class="range-input" type="range" min="0" max="100" step="5" value="50">
-                    <p class="opt-help" data-i18n="options.breakDimHelp"></p>
-                  </div>
-
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-bg-blur" data-i18n="options.backgroundBlur">Background blur</label>
-                      <output id="val-bg-blur" class="slider-value mono" for="opt-bg-blur">0%</output>
-                    </div>
-                    <input id="opt-bg-blur" class="range-input" type="range" min="0" max="100" step="5" value="0">
-                    <p class="opt-help" data-i18n="options.backgroundBlurHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-undim-breaks" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.undimInBreaks">Undim during breaks</span>
-                      <span class="opt-help" data-i18n="options.undimInBreaksHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-bg-parallax" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.backgroundParallax">Background parallax</span>
-                      <span class="opt-help" data-i18n="options.backgroundParallaxHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-kiai-flash" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.kiaiFlash">Kiai flash</span>
-                      <span class="opt-help" data-i18n="options.kiaiFlashHelp"></span>
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <!-- 4. Cursor -->
-            <details class="settings-section" data-section="cursor" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.cursor">Cursor</span>
-                  <span id="section-badge-cursor" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.cursorSub">Cursor size, trail, glow, ripples, and skin override.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="settings-grid-2">
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-cursor-size" data-i18n="options.cursorSize">Cursor size</label>
-                      <output id="val-cursor-size" class="slider-value mono" for="opt-cursor-size">1.00×</output>
-                    </div>
-                    <input id="opt-cursor-size" class="range-input" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
-                    <p class="opt-help" data-i18n="options.cursorSizeHelp"></p>
-                  </div>
-
-                  <div id="field-cursor-trail-len" class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-cursor-trail-len" data-i18n="options.cursorTrailLength">Trail length</label>
-                      <output id="val-cursor-trail-len" class="slider-value mono" for="opt-cursor-trail-len">1.00×</output>
-                    </div>
-                    <input id="opt-cursor-trail-len" class="range-input" type="range" min="0.25" max="4.0" step="0.25" value="1.0">
-                    <p class="opt-help" data-i18n="options.cursorTrailLengthHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-cursor-trail" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.cursorTrail">Cursor trail</span>
-                      <span class="opt-help" data-i18n="options.cursorTrailHelp"></span>
-                    </span>
-                  </label>
-
-                  <label id="field-cursor-trail-glow" class="toggle-row">
-                    <input id="opt-cursor-trail-glow" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.cursorTrailGlow">Trail glow</span>
-                      <span class="opt-help" data-i18n="options.cursorTrailGlowHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-cursor-rainbow" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.cursorRainbow">Rainbow cursor</span>
-                      <span class="opt-help" data-i18n="options.cursorRainbowHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-cursor-ripples" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.cursorRipples">Cursor ripples</span>
-                      <span class="opt-help" data-i18n="options.cursorRipplesHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-cursor-scale-cs" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.cursorScaleToCs">Scale with CS</span>
-                      <span class="opt-help" data-i18n="options.cursorScaleToCsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-skin-cursor" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.skinCursor">Use skin cursor</span>
-                      <span class="opt-help" data-i18n="options.skinCursorHelp"></span>
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <!-- 5. Hit objects -->
-            <details class="settings-section" data-section="objects" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.objects">Hit objects</span>
-                  <span id="section-badge-objects" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.objectsSub">Circles, sliders, colours, animations, and hit judgments.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-approach-circles" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.approachCircles">Approach circles</span>
-                      <span class="opt-help" data-i18n="options.approachCirclesHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-combo-numbers" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.comboNumbers">Combo numbers</span>
-                      <span class="opt-help" data-i18n="options.comboNumbersHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-snaking-in" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.sliderSnakingIn">Slider snaking in</span>
-                      <span class="opt-help" data-i18n="options.sliderSnakingInHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-snaking-out" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.sliderSnakingOut">Slider snaking out</span>
-                      <span class="opt-help" data-i18n="options.sliderSnakingOutHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-follow-points" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.followPoints">Follow points</span>
-                      <span class="opt-help" data-i18n="options.followPointsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-hit-lighting" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.hitLighting">Hit lighting</span>
-                      <span class="opt-help" data-i18n="options.hitLightingHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-beatmap-colors" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.beatmapColors">Beatmap combo colours</span>
-                      <span class="opt-help" data-i18n="options.beatmapColorsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-objects-rainbow" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.objectsRainbow">Rainbow objects</span>
-                      <span class="opt-help" data-i18n="options.objectsRainbowHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-objects-flash" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.objectsFlashToBeat">Flash to beat</span>
-                      <span class="opt-help" data-i18n="options.objectsFlashToBeatHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-hit-judgments" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.hitJudgments">Hit judgments</span>
-                      <span class="opt-help" data-i18n="options.hitJudgmentsHelp"></span>
-                    </span>
-                  </label>
-
-                  <label id="field-hide-300s" class="toggle-row">
-                    <input id="opt-hide-300s" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.hide300s">Hide 300s</span>
-                      <span class="opt-help" data-i18n="options.hide300sHelp"></span>
-                    </span>
-                  </label>
-
-                  <label class="toggle-row">
-                    <input id="opt-slider-breaks" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.showSliderBreaks">Slider breaks</span>
-                      <span class="opt-help" data-i18n="options.showSliderBreaksHelp"></span>
-                    </span>
-                  </label>
-                </div>
-
-                <!-- Custom combo colours (up to 8 pickers) -->
-                <div class="combo-colors-box">
-                  <div class="combo-colors-head">
-                    <div>
-                      <span class="field-label" data-i18n="options.comboColors">Custom combo colours</span>
-                      <p class="opt-help" data-i18n="options.comboColorsHelp"></p>
-                    </div>
-                    <div class="combo-colors-actions">
-                      <button id="combo-colors-add" type="button" class="btn btn-secondary btn-xs" data-i18n="options.comboColorsAdd">+ Add colour</button>
-                      <button id="combo-colors-clear" type="button" class="btn btn-ghost btn-xs" data-i18n="options.comboColorsClear" hidden>Clear</button>
-                    </div>
-                  </div>
-                  <p id="combo-colors-empty" class="combo-colors-empty" data-i18n="options.comboColorsEmpty">Using skin / beatmap colours</p>
-                  <div id="combo-colors-list" class="combo-colors-list"></div>
-                </div>
-              </div>
-            </details>
-
-            <!-- 6. HUD & Playfield -->
-            <details class="settings-section" data-section="hud" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.hud">HUD &amp; Playfield</span>
-                  <span id="section-badge-hud" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.hudSub">Toggle HUD overlays and adjust HUD or playfield scale.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="hud-header">
-                  <span class="field-label" data-i18n="options.hudElements">HUD elements</span>
-                  <div class="hud-quick-actions">
-                    <button id="hud-all-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudAll">All on</button>
-                    <button id="hud-defaults-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudDefaults">Defaults</button>
-                    <button id="hud-minimal-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudMinimal">Minimal</button>
-                    <button id="hud-none-btn" type="button" class="btn btn-ghost btn-xs" data-i18n="options.hudNone">Hide all</button>
-                  </div>
-                </div>
-                <div id="hud-toggles" class="toggle-chip-grid"></div>
-
-                <div class="settings-grid-2">
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-hud-scale" data-i18n="options.hudScale">HUD scale</label>
-                      <output id="val-hud-scale" class="slider-value mono" for="opt-hud-scale">1.00×</output>
-                    </div>
-                    <input id="opt-hud-scale" class="range-input" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
-                    <p class="opt-help" data-i18n="options.hudScaleHelp"></p>
-                  </div>
-
-                  <div class="slider-field">
-                    <div class="slider-head">
-                      <label class="field-label" for="opt-playfield-scale" data-i18n="options.playfieldScale">Playfield scale</label>
-                      <output id="val-playfield-scale" class="slider-value mono" for="opt-playfield-scale">1.00×</output>
-                    </div>
-                    <input id="opt-playfield-scale" class="range-input" type="range" min="0.5" max="1.2" step="0.05" value="1.0">
-                    <p class="opt-help" data-i18n="options.playfieldScaleHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-playfield-borders" type="checkbox">
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.playfieldBorders">Playfield borders</span>
-                      <span class="opt-help" data-i18n="options.playfieldBordersHelp"></span>
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <!-- 7. Effects -->
-            <details class="settings-section" data-section="effects" open>
-              <summary class="settings-section-head">
-                <span class="settings-section-title-wrap">
-                  <span class="settings-section-title" data-i18n="settings.section.effects">Effects</span>
-                  <span id="section-badge-effects" class="section-mod-badge" hidden></span>
-                </span>
-                <span class="settings-section-sub" data-i18n="settings.section.effectsSub">Motion blur, results screen, and intro trimming.</span>
-              </summary>
-
-              <div class="settings-section-body">
-                <div class="settings-grid-2">
-                  <div class="option-block">
-                    <span class="field-label" id="motion-blur-label" data-i18n="options.motionBlur">Motion blur</span>
-                    <div id="motion-blur-group" class="segmented" role="group" aria-labelledby="motion-blur-label"></div>
-                    <p class="opt-help" data-i18n="options.motionBlurHelp"></p>
-                    <p id="motion-blur-slow-note" class="opt-warn" hidden></p>
-                  </div>
-
-                  <div class="option-block">
-                    <span class="field-label" id="results-screen-label" data-i18n="options.resultsScreen">Results screen</span>
-                    <div id="results-screen-group" class="segmented" role="group" aria-labelledby="results-screen-label"></div>
-                    <p class="opt-help" data-i18n="options.resultsScreenHelp"></p>
-                  </div>
-                </div>
-
-                <div class="toggle-grid">
-                  <label class="toggle-row">
-                    <input id="opt-skip-intro" type="checkbox" checked>
-                    <span class="toggle-copy">
-                      <span class="toggle-title" data-i18n="options.skipIntro">Skip intro</span>
-                      <span class="opt-help" data-i18n="options.skipIntroHelp"></span>
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </details>
+            <div id="quality-controls" class="settings-list settings-list-single"></div>
           </div>
-        </details>
-
-        <!-- Error alert -->
-        <div id="form-error" class="alert alert-error" role="alert" hidden></div>
-
-        <!-- Submit -->
-        <div class="form-actions">
-          <button id="submit-btn" type="submit" class="btn btn-primary btn-lg" data-i18n="upload.submit">Render replay</button>
+          <div class="setup-block">
+            <div class="block-head">
+              <h3 class="block-title" data-i18n="setup.volume">Volume</h3>
+            </div>
+            <div id="volume-controls" class="settings-list settings-list-single"></div>
+          </div>
         </div>
-      </form>
-    </section>
 
-    <!-- Recent renders -->
-    <section id="recent-section" class="recent-section" aria-labelledby="recent-heading">
-      <div class="section-header">
-        <h2 id="recent-heading" class="section-title" data-i18n="recent.heading">Recent renders</h2>
+        <div class="setup-block">
+          <div class="block-head">
+            <h3 class="block-title" data-i18n="setup.style">Style</h3>
+            <span id="style-custom-note" class="block-meta" data-i18n="style.custom" hidden>Your own mix</span>
+          </div>
+          <div id="style-presets" class="preset-row" role="group" data-i18n-aria="setup.style"></div>
+        </div>
+
+        <details id="more-settings" class="more-settings">
+          <summary class="more-summary">
+            <span class="more-title" data-i18n="settings.more">More settings</span>
+            <span class="more-sub" data-i18n="settings.moreSub">Background and objects, cursor, HUD, audio, video and encoding</span>
+            <span id="more-settings-count" class="group-count mono" hidden></span>
+            <svg class="icon more-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div id="more-settings-body" class="more-body"></div>
+        </details>
+      </section>
+
+      <div class="action-bar">
+        <div class="action-bar-inner">
+          <div class="action-summary">
+            <span id="summary-main" class="summary-main mono"></span>
+            <span id="summary-changes" class="summary-changes"></span>
+          </div>
+          <button id="reset-options-btn" type="button" class="text-btn" data-i18n="settings.reset" hidden>Reset</button>
+          <button id="submit-btn" type="submit" class="btn btn-primary btn-lg" data-i18n="upload.submit">Render video</button>
+        </div>
+        <div id="form-error" class="alert alert-error" role="alert" hidden></div>
       </div>
+    </form>
+
+    <section id="recent-section" class="recent-section" aria-labelledby="recent-heading">
+      <h2 id="recent-heading" class="section-title" data-i18n="recent.heading">Recent renders</h2>
       <div id="recent-status" class="recent-status" hidden></div>
       <div id="recent-grid" class="recent-grid"></div>
-      <div class="recent-more-wrap">
-        <button id="recent-load-more" type="button" class="btn btn-secondary" hidden data-i18n="recent.loadMore">Load more</button>
+      <div class="recent-more">
+        <button id="recent-load-more" type="button" class="btn btn-quiet" hidden data-i18n="recent.loadMore">Load more</button>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p data-i18n="footer.note">Free, open, and anonymous osu!standard replay rendering. Not affiliated with osu! or ppy.</p>
+      <p data-i18n="footer.note">Free and anonymous osu!standard replay rendering. Not affiliated with osu! or ppy.</p>
     </div>
   </footer>
 </body>

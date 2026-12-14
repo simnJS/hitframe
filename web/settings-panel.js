@@ -1,15 +1,20 @@
 /**
- * Full render customisation panel controller:
- * - Presets row (Classic, Clean, Streamer, Cinematic) + Reset to defaults
- * - 7 organised sections: Video, Audio, Background, Cursor, Hit objects, HUD & Playfield, Effects
- * - Custom combo colour pickers (0..8 RGB triples)
- * - Dependent control dimming (break dim, cursor trail sub-options, hide 300s)
- * - Live summary line on the collapsible panel header showing what changed from defaults
+ * Render settings on the home page, in two layers:
+ * - Up front: video quality (resolution + fps), volume (music + hitsounds)
+ *   and four style presets. The skin gallery sits above them (skin-gallery.js).
+ * - "More settings": one disclosure with every other option, in five groups
+ *   (background & objects, cursor, HUD, audio, video & encoding), each with a
+ *   short line of help.
+ * Every control is described once in `GROUPS` / the quick lists and built
+ * from it; `syncUI()` writes the options back into every control.
+ * The action bar shows what differs from the defaults, with a reset.
  */
 
 import { t } from '/static/i18n.js';
-import { clearChildren, el } from '/static/format.js';
+import { clearChildren, el, formatDecimal, formatPercent } from '/static/format.js';
+import { icon } from '/static/icons.js';
 import {
+  AUDIO_OFFSET_RANGE,
   CODEC_OPTIONS,
   DEFAULT_COMBO_PALETTE,
   FPS_OPTIONS,
@@ -19,543 +24,551 @@ import {
   QUALITY_OPTIONS,
   RESOLUTION_PRESETS,
   RESULTS_SCREEN_OPTIONS,
-  SETTINGS_PRESETS,
+  STYLE_PRESETS,
   allHud,
   applyPreset,
   defaultHud,
   defaultOptions,
   hexToRgb,
   resolutionIdFor,
-  resolutionLabelFor,
   rgbToHex,
   summarizeChanges,
 } from '/static/options.js';
 
-const SECTION_IDS = ['video', 'audio', 'background', 'cursor', 'objects', 'hud', 'effects'];
+const pct = (v) => formatPercent(v * 100);
+const times = (v) => `${formatDecimal(Number(v), 2)}×`;
+const ms = (v) => `${v > 0 ? '+' : ''}${Math.round(v)} ms`;
 
-function buildSegmentedGroup(container, items, getSelectedValue, onPick) {
-  clearChildren(container);
-  for (const item of items) {
-    const active = String(getSelectedValue()) === String(item.value);
-    const btn = el(
+function getPath(obj, path) {
+  return path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
+}
+
+function setPath(obj, path, value) {
+  const keys = path.split('.');
+  const last = keys.pop();
+  const target = keys.reduce((o, k) => o[k], obj);
+  target[last] = value;
+}
+
+const sw = (path, key, extra = {}) => ({ type: 'switch', path, key, ...extra });
+const range = (path, key, min, max, step, format, extra = {}) => ({
+  type: 'range', path, key, min, max, step, format, ...extra,
+});
+
+const trailOff = (o) => !o.render.cursor_trail;
+
+/** The "More settings" groups, in order. */
+const GROUPS = [
+  {
+    id: 'objects',
+    items: [
+      { type: 'sub', key: 'background' },
+      range('render.background_dim', 'bgDim', 0, 1, 0.05, pct),
+      range('render.background_blur', 'bgBlur', 0, 1, 0.05, pct),
+      sw('render.undim_in_breaks', 'undimBreaks'),
+      range('render.break_dim', 'breakDim', 0, 1, 0.05, pct, { disabledIf: (o) => !o.render.undim_in_breaks }),
+      sw('render.background_parallax', 'parallax'),
+      sw('render.kiai_flash', 'kiaiFlash'),
+      { type: 'sub', key: 'objects' },
+      sw('render.approach_circles', 'approachCircles'),
+      sw('render.combo_numbers', 'comboNumbers'),
+      sw('render.slider_snaking_in', 'snakingIn'),
+      sw('render.slider_snaking_out', 'snakingOut'),
+      sw('render.follow_points', 'followPoints'),
+      sw('render.hit_lighting', 'hitLighting'),
+      sw('render.hit_judgments', 'hitJudgments'),
+      sw('render.hide_300s', 'hide300s', { disabledIf: (o) => !o.render.hit_judgments }),
+      sw('render.show_slider_breaks', 'sliderBreaks'),
+      sw('render.objects_flash_to_beat', 'flashBeat'),
+      { type: 'sub', key: 'colours' },
+      sw('render.beatmap_colors', 'beatmapColors'),
+      sw('render.objects_rainbow', 'objectsRainbow'),
+      { type: 'combo' },
+      { type: 'sub', key: 'playfield' },
+      range('render.playfield_scale', 'playfieldScale', 0.5, 1.2, 0.05, times),
+      sw('render.playfield_borders', 'playfieldBorders'),
+    ],
+  },
+  {
+    id: 'cursor',
+    items: [
+      sw('render.skin_cursor', 'skinCursor'),
+      range('render.cursor_size', 'cursorSize', 0.5, 2, 0.05, times),
+      sw('render.cursor_scale_to_cs', 'cursorCs'),
+      sw('render.cursor_trail', 'cursorTrail'),
+      range('render.cursor_trail_length', 'trailLength', 0.25, 4, 0.25, times, { disabledIf: trailOff }),
+      sw('render.cursor_trail_glow', 'trailGlow', { disabledIf: trailOff }),
+      sw('render.cursor_rainbow', 'cursorRainbow'),
+      sw('render.cursor_ripples', 'cursorRipples'),
+    ],
+  },
+  {
+    id: 'hud',
+    items: [
+      { type: 'hud' },
+      range('render.hud_scale', 'hudScale', 0.5, 2, 0.05, times),
+    ],
+  },
+  {
+    id: 'audio',
+    items: [
+      range('audio.master_volume', 'masterVolume', 0, 1, 0.05, pct),
+      range('audio.audio_offset_ms', 'audioOffset', AUDIO_OFFSET_RANGE.min, AUDIO_OFFSET_RANGE.max, AUDIO_OFFSET_RANGE.step, ms),
+      sw('audio.use_beatmap_hitsounds', 'mapHitsounds'),
+      sw('audio.combo_break_sound', 'comboBreak'),
+      sw('audio.slider_slide_sounds', 'sliderSlide'),
+      sw('audio.spinner_sounds', 'spinnerSounds'),
+      sw('audio.nightcore_beats', 'nightcoreBeats'),
+      sw('audio.keep_pitch_on_rate_change', 'keepPitch'),
+    ],
+  },
+  {
+    id: 'video',
+    items: [
+      sw('skip_intro', 'skipIntro'),
+      {
+        type: 'segmented',
+        path: 'render.results_screen_s',
+        key: 'resultsScreen',
+        options: () => RESULTS_SCREEN_OPTIONS.map((s) => ({
+          value: s,
+          label: s === 0 ? t('options.off') : t('options.seconds', { s }),
+        })),
+      },
+      {
+        type: 'segmented',
+        path: 'render.motion_blur',
+        key: 'motionBlur',
+        options: () => MOTION_BLUR_OPTIONS.map((n) => ({
+          value: n,
+          label: n === 1 ? t('options.off') : `${n}×`,
+        })),
+        note: (o) => (o.render.motion_blur > 1 ? t('set.motionBlur.slow', { n: o.render.motion_blur }) : null),
+      },
+      {
+        type: 'segmented',
+        path: 'codec',
+        key: 'codec',
+        options: () => CODEC_OPTIONS.map((c) => ({ value: c, label: t(`options.codec.${c}`) })),
+      },
+      {
+        type: 'segmented',
+        path: 'quality',
+        key: 'quality',
+        options: () => QUALITY_OPTIONS.map((q) => ({ value: q, label: t(`options.quality.${q}`) })),
+      },
+      sw('hardware_encoding', 'hwEncoding'),
+    ],
+  },
+];
+
+const QUICK_QUALITY = [
+  {
+    type: 'segmented',
+    key: 'resolution',
+    get: (o) => resolutionIdFor(o.render.width, o.render.height),
+    set: (o, id) => {
+      const preset = RESOLUTION_PRESETS.find((p) => p.id === id);
+      if (preset) {
+        o.render.width = preset.width;
+        o.render.height = preset.height;
+      }
+    },
+    options: () => RESOLUTION_PRESETS.map((p) => ({ value: p.id, label: p.label })),
+  },
+  {
+    type: 'segmented',
+    path: 'render.fps',
+    key: 'fps',
+    options: () => FPS_OPTIONS.map((fps) => ({ value: fps, label: String(fps) })),
+  },
+];
+
+const QUICK_VOLUME = [
+  range('music_volume', 'musicVolume', 0, 1, 0.05, pct),
+  range('hitsound_volume', 'hitsoundVolume', 0, 1, 0.05, pct),
+];
+
+let uid = 0;
+
+export function createSettingsPanel(root, { getOptions, setOptions, onChange }) {
+  const qs = (sel) => root.querySelector(sel);
+  /** Functions writing the current options into each control. */
+  const syncers = [];
+
+  function commit(next) {
+    setOptions(next);
+    syncUI();
+    onChange?.();
+  }
+
+  function update(mutator) {
+    const opts = structuredClone(getOptions());
+    mutator(opts);
+    commit(opts);
+  }
+
+  const read = (item, o) => (item.get ? item.get(o) : getPath(o, item.path));
+  const write = (item, o, v) => (item.set ? item.set(o, v) : setPath(o, item.path, v));
+
+  function textBlock(item, labelFor) {
+    const helpKey = `set.${item.key}.help`;
+    const help = t(helpKey);
+    return el(
+      'div',
+      { class: 'setting-text' },
+      labelFor
+        ? el('label', { class: 'setting-label', for: labelFor }, t(`set.${item.key}`))
+        : el('span', { class: 'setting-label', id: `${labelFor || ''}lbl-${item.key}` }, t(`set.${item.key}`)),
+      help !== helpKey ? el('span', { class: 'setting-help' }, help) : null,
+    );
+  }
+
+  function buildSwitch(item) {
+    const id = `opt-${item.key}-${(uid += 1)}`;
+    const input = el('input', {
+      type: 'checkbox',
+      role: 'switch',
+      class: 'switch',
+      id,
+      onChange: (ev) => update((o) => write(item, o, ev.target.checked)),
+    });
+    const row = el('div', { class: 'setting setting-switch' }, textBlock(item, id), input);
+    syncers.push((o) => {
+      input.checked = Boolean(read(item, o));
+      const off = item.disabledIf ? item.disabledIf(o) : false;
+      input.disabled = off;
+      row.classList.toggle('is-disabled', off);
+    });
+    return row;
+  }
+
+  function buildRange(item) {
+    const id = `opt-${item.key}-${(uid += 1)}`;
+    const output = el('output', { class: 'setting-value mono', for: id });
+    const input = el('input', {
+      type: 'range',
+      class: 'range',
+      id,
+      min: String(item.min),
+      max: String(item.max),
+      step: String(item.step),
+      onInput: (ev) => update((o) => write(item, o, Number(ev.target.value))),
+    });
+    const row = el(
+      'div',
+      { class: 'setting setting-range' },
+      el('div', { class: 'setting-head' }, textBlock(item, id), output),
+      input,
+    );
+    syncers.push((o) => {
+      const v = Number(read(item, o));
+      if (Number(input.value) !== v) input.value = String(v);
+      output.textContent = item.format(v);
+      const fill = ((v - item.min) / (item.max - item.min)) * 100;
+      input.style.setProperty('--fill', `${fill}%`);
+      const off = item.disabledIf ? item.disabledIf(o) : false;
+      input.disabled = off;
+      row.classList.toggle('is-disabled', off);
+    });
+    return row;
+  }
+
+  function buildSegmented(item) {
+    const labelId = `lbl-${item.key}-${(uid += 1)}`;
+    const group = el('div', { class: 'segmented', role: 'group', 'aria-labelledby': labelId });
+    for (const opt of item.options()) {
+      group.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'seg',
+            dataset: { value: String(opt.value) },
+            'aria-pressed': 'false',
+            onClick: () => update((o) => write(item, o, opt.value)),
+          },
+          opt.label,
+        ),
+      );
+    }
+    const helpKey = `set.${item.key}.help`;
+    const help = t(helpKey);
+    const note = item.note ? el('p', { class: 'setting-note', hidden: true }) : null;
+    const row = el(
+      'div',
+      { class: 'setting setting-segmented' },
+      el(
+        'div',
+        { class: 'setting-text' },
+        el('span', { class: 'setting-label', id: labelId }, t(`set.${item.key}`)),
+        help !== helpKey ? el('span', { class: 'setting-help' }, help) : null,
+      ),
+      group,
+      note,
+    );
+    syncers.push((o) => {
+      const current = String(read(item, o));
+      for (const btn of group.children) {
+        const active = btn.dataset.value === current;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      if (note) {
+        const text = item.note(o);
+        note.hidden = !text;
+        note.textContent = text || '';
+      }
+    });
+    return row;
+  }
+
+  function buildHud() {
+    const chips = el('div', { class: 'chip-grid' });
+    const boxes = new Map();
+    for (const key of HUD_KEYS) {
+      const id = `hud-${key}`;
+      const box = el('input', {
+        type: 'checkbox',
+        id,
+        onChange: (ev) => update((o) => { o.render.hud[key] = ev.target.checked; }),
+      });
+      boxes.set(key, box);
+      chips.appendChild(el('label', { class: 'chip', for: id }, box, el('span', null, t(`hud.${key}`))));
+    }
+    const quick = (labelKey, hud) => el(
+      'button',
+      { type: 'button', class: 'text-btn', onClick: () => update((o) => { o.render.hud = hud(); }) },
+      t(labelKey),
+    );
+    syncers.push((o) => {
+      for (const [key, box] of boxes) box.checked = Boolean(o.render.hud[key]);
+    });
+    return el(
+      'div',
+      { class: 'setting setting-wide' },
+      el(
+        'div',
+        { class: 'setting-head' },
+        el(
+          'div',
+          { class: 'setting-text' },
+          el('span', { class: 'setting-label' }, t('set.hudElements')),
+          el('span', { class: 'setting-help' }, t('set.hudElements.help')),
+        ),
+        el(
+          'div',
+          { class: 'text-btn-row' },
+          quick('set.hudAll', () => allHud(true)),
+          quick('set.hudDefault', defaultHud),
+          quick('set.hudNone', () => allHud(false)),
+        ),
+      ),
+      chips,
+    );
+  }
+
+  function buildCombo() {
+    const list = el('div', { class: 'swatches' });
+    const empty = el('span', { class: 'setting-help' }, t('set.comboColors.empty'));
+    const addBtn = el(
       'button',
       {
         type: 'button',
-        class: active ? 'seg-btn is-active' : 'seg-btn',
-        'aria-pressed': active ? 'true' : 'false',
-        dataset: { value: String(item.value) },
-        onClick: () => onPick(item.value),
+        class: 'btn btn-quiet btn-sm',
+        onClick: () => update((o) => {
+          const colors = o.render.combo_colors;
+          if (colors.length < MAX_COMBO_COLORS) colors.push([...DEFAULT_COMBO_PALETTE[colors.length % DEFAULT_COMBO_PALETTE.length]]);
+        }),
       },
-      item.label,
+      icon('plus'),
+      el('span', null, t('set.comboColors.add')),
     );
-    container.appendChild(btn);
-  }
-}
+    const clearBtn = el(
+      'button',
+      { type: 'button', class: 'text-btn', onClick: () => update((o) => { o.render.combo_colors = []; }) },
+      t('set.comboColors.clear'),
+    );
 
-function syncSegmentedGroup(container, currentValue) {
-  if (!container) return;
-  for (const btn of container.querySelectorAll('.seg-btn')) {
-    const active = btn.dataset.value === String(currentValue);
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  }
-}
-
-export function createSettingsPanel(root, { getOptions, setOptions }) {
-  const qs = (sel) => root.querySelector(sel);
-
-  const summaryLineEl = qs('#settings-summary-line');
-  const summaryCountEl = qs('#settings-summary-count');
-  const presetsRow = qs('#settings-presets');
-  const comboListEl = qs('#combo-colors-list');
-  const comboEmptyEl = qs('#combo-colors-empty');
-  const comboAddBtn = qs('#combo-colors-add');
-  const comboClearBtn = qs('#combo-colors-clear');
-  const motionBlurNoteEl = qs('#motion-blur-slow-note');
-
-  function update(mutator) {
-    const opts = getOptions();
-    mutator(opts);
-    setOptions(opts);
-    syncUI();
-  }
-
-  function buildPresetsRow() {
-    clearChildren(presetsRow);
-    for (const preset of SETTINGS_PRESETS) {
-      const btn = el(
-        'button',
-        {
-          type: 'button',
-          class: 'preset-btn',
-          dataset: { preset: preset.id },
-          'aria-pressed': 'false',
-          onClick: () => {
-            const next = applyPreset(getOptions(), preset.id);
-            setOptions(next);
-            syncUI();
-          },
-        },
-        el('span', { class: 'preset-btn-name' }, t(`settings.preset.${preset.id}`)),
-        el('span', { class: 'preset-btn-desc' }, t(`settings.preset.${preset.id}Desc`)),
-      );
-      presetsRow.appendChild(btn);
-    }
-  }
-
-  function buildHudGrid() {
-    const grid = qs('#hud-toggles');
-    clearChildren(grid);
-    for (const key of HUD_KEYS) {
-      const id = `hud-${key}`;
-      const checkbox = el('input', {
-        type: 'checkbox',
-        id,
-        onChange: (ev) => {
-          update((opts) => {
-            opts.render.hud[key] = ev.target.checked;
-          });
-        },
+    function rebuild(colors) {
+      clearChildren(list);
+      colors.forEach((rgb, index) => {
+        const input = el('input', {
+          type: 'color',
+          class: 'swatch-input',
+          value: rgbToHex(rgb),
+          'aria-label': t('set.comboColors.picker', { index: index + 1 }),
+          onInput: (ev) => update((o) => { o.render.combo_colors[index] = hexToRgb(ev.target.value); }),
+        });
+        list.appendChild(
+          el(
+            'div',
+            { class: 'swatch' },
+            input,
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'icon-btn',
+                'aria-label': t('set.comboColors.remove', { index: index + 1 }),
+                onClick: () => update((o) => { o.render.combo_colors.splice(index, 1); }),
+              },
+              icon('x', 14),
+            ),
+          ),
+        );
       });
-      const label = el(
-        'label',
-        { class: 'toggle-chip', for: id },
-        checkbox,
-        el('span', { class: 'toggle-chip-text' }, t(`hud.${key}`)),
-      );
-      grid.appendChild(label);
-    }
-  }
-
-  function renderComboColors() {
-    const colors = getOptions().render.combo_colors;
-    clearChildren(comboListEl);
-
-    if (comboEmptyEl) {
-      comboEmptyEl.hidden = colors.length > 0;
-    }
-    if (comboClearBtn) {
-      comboClearBtn.hidden = colors.length === 0;
-    }
-    if (comboAddBtn) {
-      comboAddBtn.disabled = colors.length >= MAX_COMBO_COLORS;
     }
 
-    colors.forEach((rgb, index) => {
-      const hex = rgbToHex(rgb);
-      const swatchInput = el('input', {
-        type: 'color',
-        class: 'combo-color-input',
-        value: hex,
-        'aria-label': t('options.comboColorsPicker', { index: index + 1 }),
-        onInput: (ev) => {
-          update((opts) => {
-            opts.render.combo_colors[index] = hexToRgb(ev.target.value);
-          });
-        },
-      });
-      const hexText = el('span', { class: 'combo-color-hex mono' }, hex.toUpperCase());
-      const removeBtn = el(
-        'button',
-        {
-          type: 'button',
-          class: 'combo-color-remove',
-          'aria-label': t('options.comboColorsRemove', { index: index + 1 }),
-          onClick: () => {
-            update((opts) => {
-              opts.render.combo_colors.splice(index, 1);
-            });
-          },
-        },
-        '×',
-      );
-      const chip = el(
-        'div',
-        { class: 'combo-color-chip' },
-        swatchInput,
-        hexText,
-        removeBtn,
-      );
-      comboListEl.appendChild(chip);
+    syncers.push((o) => {
+      const colors = o.render.combo_colors;
+      const inputs = [...list.querySelectorAll('.swatch-input')];
+      // Rebuild only on a count change, so a picker stays open while dragging.
+      if (inputs.length !== colors.length) rebuild(colors);
+      else inputs.forEach((inp, i) => { if (inp.value.toLowerCase() !== rgbToHex(colors[i])) inp.value = rgbToHex(colors[i]); });
+      empty.hidden = colors.length > 0;
+      clearBtn.hidden = colors.length === 0;
+      addBtn.disabled = colors.length >= MAX_COMBO_COLORS;
     });
+
+    return el(
+      'div',
+      { class: 'setting setting-wide' },
+      el(
+        'div',
+        { class: 'setting-head' },
+        el(
+          'div',
+          { class: 'setting-text' },
+          el('span', { class: 'setting-label' }, t('set.comboColors')),
+          el('span', { class: 'setting-help' }, t('set.comboColors.help')),
+        ),
+        clearBtn,
+      ),
+      el('div', { class: 'swatch-row' }, list, empty, addBtn),
+    );
   }
+
+  function buildItem(item) {
+    switch (item.type) {
+      case 'switch': return buildSwitch(item);
+      case 'range': return buildRange(item);
+      case 'segmented': return buildSegmented(item);
+      case 'hud': return buildHud();
+      case 'combo': return buildCombo();
+      case 'sub': return el('h4', { class: 'settings-sub' }, t(`sub.${item.key}`));
+      default: return null;
+    }
+  }
+
+  // Style presets
+  const presetsRow = qs('#style-presets');
+  const presetNote = qs('#style-custom-note');
+  const presetButtons = STYLE_PRESETS.map((preset) => el(
+    'button',
+    {
+      type: 'button',
+      class: 'preset',
+      'aria-pressed': 'false',
+      dataset: { preset: preset.id },
+      onClick: () => commit(applyPreset(getOptions(), preset.id)),
+    },
+    el('span', { class: 'preset-name' }, t(`style.${preset.id}`)),
+    el('span', { class: 'preset-desc' }, t(`style.${preset.id}.desc`)),
+  ));
+  clearChildren(presetsRow);
+  presetsRow.append(...presetButtons);
+
+  // Up-front quality + volume
+  const qualityHost = qs('#quality-controls');
+  clearChildren(qualityHost);
+  qualityHost.append(...QUICK_QUALITY.map(buildItem));
+  const volumeHost = qs('#volume-controls');
+  clearChildren(volumeHost);
+  volumeHost.append(...QUICK_VOLUME.map(buildItem));
+
+  // More settings
+  const moreBody = qs('#more-settings-body');
+  const groupCounts = new Map();
+  clearChildren(moreBody);
+  for (const group of GROUPS) {
+    const count = el('span', { class: 'group-count mono', hidden: true });
+    groupCounts.set(group.id, count);
+    moreBody.appendChild(
+      el(
+        'section',
+        { class: 'settings-group', 'aria-labelledby': `group-${group.id}` },
+        el(
+          'header',
+          { class: 'settings-group-head' },
+          el('h3', { class: 'settings-group-title', id: `group-${group.id}` }, t(`group.${group.id}`), count),
+          el('p', { class: 'settings-group-sub' }, t(`group.${group.id}.sub`)),
+        ),
+        el('div', { class: 'settings-list' }, ...group.items.map(buildItem)),
+      ),
+    );
+  }
+
+  // Summary + reset (action bar)
+  const summaryMain = document.querySelector('#summary-main');
+  const summaryChanges = document.querySelector('#summary-changes');
+  const resetBtn = document.querySelector('#reset-options-btn');
+  const moreCount = qs('#more-settings-count');
+
+  resetBtn?.addEventListener('click', () => commit(defaultOptions()));
 
   function syncSummary() {
     const opts = getOptions();
-    const { counts, items, presetId } = summarizeChanges(opts, t);
+    const { counts, items, presetId, total } = summarizeChanges(opts, t);
 
-    // Preset highlight
-    for (const btn of presetsRow.querySelectorAll('.preset-btn')) {
+    for (const btn of presetButtons) {
       const active = btn.dataset.preset === presetId;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+    if (presetNote) presetNote.hidden = presetId !== null;
 
-    // Per-section modified pill
-    for (const sec of SECTION_IDS) {
-      const badge = qs(`#section-badge-${sec}`);
-      if (!badge) continue;
-      const n = counts[sec];
-      if (n > 0) {
-        badge.textContent = t('settings.sectionModified', { count: n });
-        badge.hidden = false;
-      } else {
-        badge.hidden = true;
+    let hidden = 0;
+    for (const [id, node] of groupCounts) {
+      hidden += counts[id];
+      node.hidden = counts[id] === 0;
+      node.textContent = t('settings.changedCount', { count: counts[id] });
+    }
+    if (moreCount) {
+      moreCount.hidden = hidden === 0;
+      moreCount.textContent = t('settings.changedCount', { count: hidden });
+    }
+
+    if (summaryMain) {
+      summaryMain.textContent = t('summary.main', {
+        res: RESOLUTION_PRESETS.find((p) => p.width === opts.render.width)?.label || '',
+        fps: opts.render.fps,
+      });
+    }
+    if (summaryChanges) {
+      // A style preset reads better as its name than as the list of what it sets.
+      const parts = [];
+      if (presetId && presetId !== 'standard') parts.push(t(`style.${presetId}`));
+      for (const item of items) {
+        if (item.group === 'quality') continue;
+        if (presetId && item.style) continue;
+        parts.push(item.label);
       }
+      const max = 4;
+      const shown = parts.slice(0, max);
+      if (parts.length > max) shown.push(t('summary.more', { count: parts.length - max }));
+      summaryChanges.textContent = total === 0 ? t('summary.defaults') : shown.join(' · ') || t('summary.defaults');
+      summaryChanges.title = parts.join(' · ');
     }
-
-    // Collapsible header summary line
-    if (counts.total === 0) {
-      const res = resolutionLabelFor(opts.render.width, opts.render.height);
-      const dim = Math.round(opts.render.background_dim * 100);
-      if (summaryLineEl) {
-        summaryLineEl.textContent = t('settings.summaryDefault', {
-          res,
-          fps: opts.render.fps,
-          dim,
-        });
-        summaryLineEl.classList.remove('is-custom');
-      }
-      if (summaryCountEl) {
-        summaryCountEl.hidden = true;
-      }
-      return;
-    }
-
-    const parts = [];
-    if (presetId && presetId !== 'classic') {
-      parts.push(t(`settings.preset.${presetId}`));
-    }
-    const maxPreview = 4;
-    for (const item of items.slice(0, maxPreview)) {
-      parts.push(item);
-    }
-    if (items.length > maxPreview) {
-      parts.push(t('settings.summaryMore', { count: items.length - maxPreview }));
-    }
-
-    if (summaryLineEl) {
-      summaryLineEl.textContent = parts.join(' · ');
-      summaryLineEl.classList.add('is-custom');
-    }
-    if (summaryCountEl) {
-      summaryCountEl.textContent = counts.total === 1
-        ? t('settings.summaryCountOne')
-        : t('settings.summaryCountMany', { count: counts.total });
-      summaryCountEl.hidden = false;
-    }
+    if (resetBtn) resetBtn.hidden = total === 0;
   }
 
   function syncUI() {
     const opts = getOptions();
-    const r = opts.render;
-
-    // Segmented controls
-    syncSegmentedGroup(qs('#resolution-group'), resolutionIdFor(r.width, r.height));
-    syncSegmentedGroup(qs('#fps-group'), r.fps);
-    syncSegmentedGroup(qs('#motion-blur-group'), r.motion_blur);
-    syncSegmentedGroup(qs('#results-screen-group'), r.results_screen_s);
-
-    // Selects
-    const codecSel = qs('#opt-codec');
-    if (codecSel) codecSel.value = opts.codec;
-    const qualitySel = qs('#opt-quality');
-    if (qualitySel) qualitySel.value = opts.quality;
-
-    // Ranges
-    const setRange = (inputSel, val, outSel, text) => {
-      const inp = qs(inputSel);
-      const out = qs(outSel);
-      if (inp) inp.value = String(val);
-      if (out) out.textContent = text;
-    };
-
-    const pct = (v) => Math.round(v * 100);
-    setRange('#opt-music-vol', pct(opts.music_volume), '#val-music-vol', `${pct(opts.music_volume)}%`);
-    setRange('#opt-hitsound-vol', pct(opts.hitsound_volume), '#val-hitsound-vol', `${pct(opts.hitsound_volume)}%`);
-    setRange('#opt-bg-dim', pct(r.background_dim), '#val-bg-dim', `${pct(r.background_dim)}%`);
-    setRange('#opt-break-dim', pct(r.break_dim), '#val-break-dim', `${pct(r.break_dim)}%`);
-    setRange('#opt-bg-blur', pct(r.background_blur), '#val-bg-blur', `${pct(r.background_blur)}%`);
-    setRange('#opt-cursor-size', r.cursor_size.toFixed(2), '#val-cursor-size', `${r.cursor_size.toFixed(2)}×`);
-    setRange('#opt-cursor-trail-len', r.cursor_trail_length.toFixed(2), '#val-cursor-trail-len', `${r.cursor_trail_length.toFixed(2)}×`);
-    setRange('#opt-hud-scale', r.hud_scale.toFixed(2), '#val-hud-scale', `${r.hud_scale.toFixed(2)}×`);
-    setRange('#opt-playfield-scale', r.playfield_scale.toFixed(2), '#val-playfield-scale', `${r.playfield_scale.toFixed(2)}×`);
-
-    // Checkboxes
-    const setCheck = (sel, val) => {
-      const elNode = qs(sel);
-      if (elNode) elNode.checked = Boolean(val);
-    };
-    setCheck('#opt-hw-encoding', opts.hardware_encoding);
-    setCheck('#opt-undim-breaks', r.undim_in_breaks);
-    setCheck('#opt-bg-parallax', r.background_parallax);
-    setCheck('#opt-kiai-flash', r.kiai_flash);
-    setCheck('#opt-cursor-trail', r.cursor_trail);
-    setCheck('#opt-cursor-trail-glow', r.cursor_trail_glow);
-    setCheck('#opt-cursor-rainbow', r.cursor_rainbow);
-    setCheck('#opt-cursor-ripples', r.cursor_ripples);
-    setCheck('#opt-cursor-scale-cs', r.cursor_scale_to_cs);
-    setCheck('#opt-skin-cursor', r.skin_cursor);
-    setCheck('#opt-approach-circles', r.approach_circles);
-    setCheck('#opt-combo-numbers', r.combo_numbers);
-    setCheck('#opt-snaking-in', r.slider_snaking_in);
-    setCheck('#opt-snaking-out', r.slider_snaking_out);
-    setCheck('#opt-follow-points', r.follow_points);
-    setCheck('#opt-hit-lighting', r.hit_lighting);
-    setCheck('#opt-beatmap-colors', r.beatmap_colors);
-    setCheck('#opt-objects-rainbow', r.objects_rainbow);
-    setCheck('#opt-objects-flash', r.objects_flash_to_beat);
-    setCheck('#opt-hit-judgments', r.hit_judgments);
-    setCheck('#opt-hide-300s', r.hide_300s);
-    setCheck('#opt-slider-breaks', r.show_slider_breaks);
-    setCheck('#opt-playfield-borders', r.playfield_borders);
-    setCheck('#opt-skip-intro', opts.skip_intro);
-
-    // Dependent control states (keep values, gently dim when parent toggle is off)
-    const setDisabledGroup = (wrapSel, inputSel, disabled) => {
-      const wrap = qs(wrapSel);
-      const inp = qs(inputSel);
-      if (wrap) wrap.classList.toggle('is-disabled', disabled);
-      if (inp) inp.disabled = disabled;
-    };
-    setDisabledGroup('#field-break-dim', '#opt-break-dim', !r.undim_in_breaks);
-    setDisabledGroup('#field-cursor-trail-len', '#opt-cursor-trail-len', !r.cursor_trail);
-    setDisabledGroup('#field-cursor-trail-glow', '#opt-cursor-trail-glow', !r.cursor_trail);
-    setDisabledGroup('#field-hide-300s', '#opt-hide-300s', !r.hit_judgments);
-
-    // Motion blur slow warning
-    if (motionBlurNoteEl) {
-      if (r.motion_blur > 1) {
-        motionBlurNoteEl.textContent = t('options.motionBlurSlowNote', { n: r.motion_blur });
-        motionBlurNoteEl.hidden = false;
-      } else {
-        motionBlurNoteEl.hidden = true;
-      }
-    }
-
-    // HUD toggles
-    for (const key of HUD_KEYS) {
-      const box = qs(`#hud-${key}`);
-      if (box) box.checked = Boolean(r.hud[key]);
-    }
-
-    // Custom combo colours (only rebuild if length or values changed so colour picker stays open while dragging)
-    const existingInputs = comboListEl ? [...comboListEl.querySelectorAll('.combo-color-input')] : [];
-    const needRebuild = existingInputs.length !== r.combo_colors.length
-      || existingInputs.some((inp, i) => inp.value.toLowerCase() !== rgbToHex(r.combo_colors[i]).toLowerCase());
-    if (needRebuild) {
-      renderComboColors();
-    } else if (comboEmptyEl && comboClearBtn && comboAddBtn) {
-      comboEmptyEl.hidden = r.combo_colors.length > 0;
-      comboClearBtn.hidden = r.combo_colors.length === 0;
-      comboAddBtn.disabled = r.combo_colors.length >= MAX_COMBO_COLORS;
-      existingInputs.forEach((inp, i) => {
-        const hexSpan = inp.parentElement?.querySelector('.combo-color-hex');
-        if (hexSpan) hexSpan.textContent = rgbToHex(r.combo_colors[i]).toUpperCase();
-      });
-    }
-
+    for (const sync of syncers) sync(opts);
     syncSummary();
   }
 
-  // Initial DOM population & event wiring
-  buildPresetsRow();
-  buildHudGrid();
-
-  buildSegmentedGroup(
-    qs('#resolution-group'),
-    RESOLUTION_PRESETS.map((p) => ({ value: p.id, label: p.label })),
-    () => resolutionIdFor(getOptions().render.width, getOptions().render.height),
-    (resId) => {
-      const preset = RESOLUTION_PRESETS.find((p) => p.id === resId);
-      if (!preset) return;
-      update((opts) => {
-        opts.render.width = preset.width;
-        opts.render.height = preset.height;
-      });
-    },
-  );
-
-  buildSegmentedGroup(
-    qs('#fps-group'),
-    FPS_OPTIONS.map((fps) => ({ value: fps, label: String(fps) })),
-    () => getOptions().render.fps,
-    (fps) => {
-      update((opts) => {
-        opts.render.fps = Number(fps);
-      });
-    },
-  );
-
-  buildSegmentedGroup(
-    qs('#motion-blur-group'),
-    MOTION_BLUR_OPTIONS.map((n) => ({
-      value: n,
-      label: n === 1 ? t('options.motionBlurOff') : t('options.motionBlurFactor', { n }),
-    })),
-    () => getOptions().render.motion_blur,
-    (n) => {
-      update((opts) => {
-        opts.render.motion_blur = Number(n);
-      });
-    },
-  );
-
-  buildSegmentedGroup(
-    qs('#results-screen-group'),
-    RESULTS_SCREEN_OPTIONS.map((s) => ({
-      value: s,
-      label: s === 0 ? t('options.resultsScreenOff') : t('options.resultsScreenSec', { s }),
-    })),
-    () => getOptions().render.results_screen_s,
-    (s) => {
-      update((opts) => {
-        opts.render.results_screen_s = Number(s);
-      });
-    },
-  );
-
-  // Codec & Quality selects
-  const codecSelect = qs('#opt-codec');
-  clearChildren(codecSelect);
-  const codecLabels = {
-    h264: t('options.codecH264'),
-    hevc: t('options.codecHevc'),
-    av1: t('options.codecAv1'),
-  };
-  for (const c of CODEC_OPTIONS) {
-    codecSelect.appendChild(el('option', { value: c }, codecLabels[c]));
-  }
-  codecSelect.addEventListener('change', () => {
-    update((opts) => {
-      opts.codec = codecSelect.value;
-    });
-  });
-
-  const qualitySelect = qs('#opt-quality');
-  clearChildren(qualitySelect);
-  const qualityLabels = {
-    low: t('options.qualityLow'),
-    standard: t('options.qualityStandard'),
-    high: t('options.qualityHigh'),
-  };
-  for (const q of QUALITY_OPTIONS) {
-    qualitySelect.appendChild(el('option', { value: q }, qualityLabels[q]));
-  }
-  qualitySelect.addEventListener('change', () => {
-    update((opts) => {
-      opts.quality = qualitySelect.value;
-    });
-  });
-
-  // Ranges
-  const bindPctRange = (sel, setter) => {
-    qs(sel)?.addEventListener('input', (ev) => {
-      const pctVal = Number(ev.target.value);
-      update((opts) => setter(opts, pctVal / 100));
-    });
-  };
-  const bindFloatRange = (sel, setter) => {
-    qs(sel)?.addEventListener('input', (ev) => {
-      const val = Number(ev.target.value);
-      update((opts) => setter(opts, val));
-    });
-  };
-
-  bindPctRange('#opt-music-vol', (o, v) => { o.music_volume = v; });
-  bindPctRange('#opt-hitsound-vol', (o, v) => { o.hitsound_volume = v; });
-  bindPctRange('#opt-bg-dim', (o, v) => { o.render.background_dim = v; });
-  bindPctRange('#opt-break-dim', (o, v) => { o.render.break_dim = v; });
-  bindPctRange('#opt-bg-blur', (o, v) => { o.render.background_blur = v; });
-  bindFloatRange('#opt-cursor-size', (o, v) => { o.render.cursor_size = v; });
-  bindFloatRange('#opt-cursor-trail-len', (o, v) => { o.render.cursor_trail_length = v; });
-  bindFloatRange('#opt-hud-scale', (o, v) => { o.render.hud_scale = v; });
-  bindFloatRange('#opt-playfield-scale', (o, v) => { o.render.playfield_scale = v; });
-
-  // Booleans
-  const bindBool = (sel, setter) => {
-    qs(sel)?.addEventListener('change', (ev) => {
-      update((opts) => setter(opts, ev.target.checked));
-    });
-  };
-
-  bindBool('#opt-hw-encoding', (o, v) => { o.hardware_encoding = v; });
-  bindBool('#opt-undim-breaks', (o, v) => { o.render.undim_in_breaks = v; });
-  bindBool('#opt-bg-parallax', (o, v) => { o.render.background_parallax = v; });
-  bindBool('#opt-kiai-flash', (o, v) => { o.render.kiai_flash = v; });
-  bindBool('#opt-cursor-trail', (o, v) => { o.render.cursor_trail = v; });
-  bindBool('#opt-cursor-trail-glow', (o, v) => { o.render.cursor_trail_glow = v; });
-  bindBool('#opt-cursor-rainbow', (o, v) => { o.render.cursor_rainbow = v; });
-  bindBool('#opt-cursor-ripples', (o, v) => { o.render.cursor_ripples = v; });
-  bindBool('#opt-cursor-scale-cs', (o, v) => { o.render.cursor_scale_to_cs = v; });
-  bindBool('#opt-skin-cursor', (o, v) => { o.render.skin_cursor = v; });
-  bindBool('#opt-approach-circles', (o, v) => { o.render.approach_circles = v; });
-  bindBool('#opt-combo-numbers', (o, v) => { o.render.combo_numbers = v; });
-  bindBool('#opt-snaking-in', (o, v) => { o.render.slider_snaking_in = v; });
-  bindBool('#opt-snaking-out', (o, v) => { o.render.slider_snaking_out = v; });
-  bindBool('#opt-follow-points', (o, v) => { o.render.follow_points = v; });
-  bindBool('#opt-hit-lighting', (o, v) => { o.render.hit_lighting = v; });
-  bindBool('#opt-beatmap-colors', (o, v) => { o.render.beatmap_colors = v; });
-  bindBool('#opt-objects-rainbow', (o, v) => { o.render.objects_rainbow = v; });
-  bindBool('#opt-objects-flash', (o, v) => { o.render.objects_flash_to_beat = v; });
-  bindBool('#opt-hit-judgments', (o, v) => { o.render.hit_judgments = v; });
-  bindBool('#opt-hide-300s', (o, v) => { o.render.hide_300s = v; });
-  bindBool('#opt-slider-breaks', (o, v) => { o.render.show_slider_breaks = v; });
-  bindBool('#opt-playfield-borders', (o, v) => { o.render.playfield_borders = v; });
-  bindBool('#opt-skip-intro', (o, v) => { o.skip_intro = v; });
-
-  // Custom combo colours
-  comboAddBtn?.addEventListener('click', () => {
-    update((opts) => {
-      if (opts.render.combo_colors.length >= MAX_COMBO_COLORS) return;
-      const nextColor = DEFAULT_COMBO_PALETTE[opts.render.combo_colors.length % DEFAULT_COMBO_PALETTE.length];
-      opts.render.combo_colors.push([...nextColor]);
-    });
-  });
-
-  comboClearBtn?.addEventListener('click', () => {
-    update((opts) => {
-      opts.render.combo_colors = [];
-    });
-  });
-
-  // HUD quick actions
-  qs('#hud-all-btn')?.addEventListener('click', () => {
-    update((opts) => {
-      opts.render.hud = allHud(true);
-    });
-  });
-
-  qs('#hud-defaults-btn')?.addEventListener('click', () => {
-    update((opts) => {
-      opts.render.hud = defaultHud();
-    });
-  });
-
-  qs('#hud-minimal-btn')?.addEventListener('click', () => {
-    update((opts) => {
-      opts.render.hud = {
-        ...allHud(false),
-        combo: true,
-        accuracy: true,
-        hit_error_meter: true,
-      };
-    });
-  });
-
-  qs('#hud-none-btn')?.addEventListener('click', () => {
-    update((opts) => {
-      opts.render.hud = allHud(false);
-    });
-  });
-
-  // Reset to defaults
-  qs('#reset-options-btn')?.addEventListener('click', () => {
-    setOptions(defaultOptions());
-    syncUI();
-  });
-
   syncUI();
-
   return { syncUI };
 }

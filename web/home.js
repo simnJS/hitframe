@@ -13,25 +13,19 @@ import {
   ApiError,
   MAX_BEATMAP_BYTES,
   MAX_REPLAY_BYTES,
-  MAX_SKIN_BYTES,
   createRender,
   fetchRecentRenders,
   fetchSkins,
   fetchStats,
-  uploadSkin,
 } from '/static/api.js';
 import { formatApiError, t } from '/static/i18n.js';
 import {
-  CODEC_OPTIONS,
-  FPS_OPTIONS,
-  HUD_KEYS,
-  QUALITY_OPTIONS,
-  RESOLUTION_PRESETS,
-  defaultOptions,
   loadPreferences,
-  resolutionIdFor,
+  normalizeOptions,
   savePreferences,
 } from '/static/options.js';
+import { createSkinGallery } from '/static/skin-gallery.js';
+import { createSettingsPanel } from '/static/settings-panel.js';
 import {
   clearChildren,
   el,
@@ -51,11 +45,11 @@ const RECENT_PAGE_SIZE = 24;
 
 const state = {
   prefs: loadPreferences(),
-  skins: [],
+  skinGallery: null,
+  settingsPanel: null,
   replayFile: null,
   beatmapFile: null,
   submitting: false,
-  uploadingSkin: false,
   needBeatmap: false,
   activeProgress: null,
   recentItems: [],
@@ -327,328 +321,48 @@ function setupBeatmapPrompt() {
   });
 }
 
-/* ─────────────────────────── Skin picker ─────────────────────────── */
+/* ─────────────────────────── Skin gallery ─────────────────────────── */
 
-function renderSkinSelect() {
-  const select = qs('#skin-select');
-  clearChildren(select);
-
-  const list = state.skins.length > 0
-    ? state.skins
-    : [{ id: 'default', name: t('skin.defaultName'), author: 'osu-replay' }];
-
-  for (const skin of list) {
-    const label = skin.author ? `${skin.name} — ${skin.author}` : skin.name;
-    const opt = el('option', { value: skin.id }, label);
-    select.appendChild(opt);
-  }
-
-  const exists = list.some((s) => s.id === state.prefs.skin_id);
-  select.value = exists ? state.prefs.skin_id : list[0].id;
-  if (!exists) {
-    state.prefs.skin_id = list[0].id;
-    savePreferences(state.prefs);
-  }
+function setupSkinGallery() {
+  state.skinGallery = createSkinGallery(qs('#skin-gallery'), {
+    getSelectedId: () => state.prefs.skin_id,
+    onSelect: (skinId) => {
+      state.prefs.skin_id = skinId || 'default';
+      savePreferences(state.prefs);
+    },
+    onFeedback: (message, isError) => setSkinFeedback(message, isError),
+  });
 }
 
 async function loadSkins() {
-  const select = qs('#skin-select');
   try {
-    state.skins = await fetchSkins();
-    renderSkinSelect();
+    const skins = await fetchSkins();
+    state.skinGallery?.setSkins(skins);
   } catch {
-    state.skins = [{ id: 'default', name: t('skin.defaultName'), author: 'osu-replay' }];
-    renderSkinSelect();
-  } finally {
-    select.disabled = false;
-  }
-}
-
-function setupSkinControls() {
-  const select = qs('#skin-select');
-  const uploadBtn = qs('#skin-upload-btn');
-  const uploadInput = qs('#skin-file-input');
-
-  select.addEventListener('change', () => {
-    state.prefs.skin_id = select.value;
-    savePreferences(state.prefs);
-  });
-
-  uploadBtn.addEventListener('click', () => {
-    if (state.uploadingSkin) return;
-    uploadInput.click();
-  });
-
-  uploadInput.addEventListener('change', async () => {
-    const file = uploadInput.files?.[0];
-    uploadInput.value = '';
-    if (!file) return;
-
-    if (file.size > MAX_SKIN_BYTES) {
-      setSkinFeedback(t('upload.validationOskTooLarge', { size: formatBytes(file.size) }), true);
-      return;
-    }
-
-    state.uploadingSkin = true;
-    uploadBtn.disabled = true;
-    uploadBtn.textContent = t('skin.uploading');
-    setSkinFeedback(null);
-
-    try {
-      const created = await uploadSkin(file);
-      if (created && created.id) {
-        const idx = state.skins.findIndex((s) => s.id === created.id);
-        if (idx >= 0) {
-          state.skins[idx] = created;
-        } else {
-          state.skins.push(created);
-        }
-        state.prefs.skin_id = created.id;
-        savePreferences(state.prefs);
-        renderSkinSelect();
-        setSkinFeedback(t('skin.uploaded', { name: created.name || file.name }), false);
-      }
-    } catch (err) {
-      setSkinFeedback(t('skin.uploadFailed', { message: formatApiError(err) }), true);
-    } finally {
-      state.uploadingSkin = false;
-      uploadBtn.disabled = false;
-      uploadBtn.textContent = t('skin.uploadButton');
-    }
-  });
-}
-
-/* ─────────────────────────── Options panel ─────────────────────────── */
-
-function buildSegmentedGroup(container, name, items, getSelectedValue, onChange) {
-  clearChildren(container);
-  for (const item of items) {
-    const isActive = String(getSelectedValue()) === String(item.value);
-    const btn = el(
-      'button',
+    state.skinGallery?.setSkins([
       {
-        type: 'button',
-        class: isActive ? 'seg-btn is-active' : 'seg-btn',
-        'aria-pressed': isActive ? 'true' : 'false',
-        dataset: { value: String(item.value) },
-        onClick: () => {
-          onChange(item.value);
-          syncOptionsUI();
-          savePreferences(state.prefs);
-        },
+        id: 'default',
+        name: t('skin.defaultName'),
+        author: 'osu-replay',
+        source: 'builtin',
+        preview_url: null,
+        popularity: null,
+        tags: [],
       },
-      item.label,
-    );
-    container.appendChild(btn);
+    ]);
   }
 }
 
-function buildHudGrid() {
-  const grid = qs('#hud-toggles');
-  clearChildren(grid);
+/* ─────────────────────────── Settings panel ─────────────────────────── */
 
-  for (const key of HUD_KEYS) {
-    const id = `hud-${key}`;
-    const checkbox = el('input', {
-      type: 'checkbox',
-      id,
-      checked: state.prefs.options.render.hud[key],
-      onChange: (ev) => {
-        state.prefs.options.render.hud[key] = ev.target.checked;
-        savePreferences(state.prefs);
-      },
-    });
-    const label = el(
-      'label',
-      { class: 'toggle-chip', for: id },
-      checkbox,
-      el('span', { class: 'toggle-chip-text' }, t(`hud.${key}`)),
-    );
-    grid.appendChild(label);
-  }
-}
-
-function syncOptionsUI() {
-  const opts = state.prefs.options;
-  const r = opts.render;
-
-  // Resolution buttons
-  const currentRes = resolutionIdFor(r.width, r.height);
-  for (const btn of qs('#resolution-group').querySelectorAll('.seg-btn')) {
-    const active = btn.dataset.value === currentRes;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  }
-
-  // FPS buttons
-  for (const btn of qs('#fps-group').querySelectorAll('.seg-btn')) {
-    const active = Number(btn.dataset.value) === r.fps;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  }
-
-  // Sliders
-  const setRange = (id, val, displayId, text) => {
-    const input = qs(id);
-    const out = qs(displayId);
-    if (input) input.value = String(val);
-    if (out) out.textContent = text;
-  };
-
-  setRange('#opt-bg-dim', Math.round(r.background_dim * 100), '#val-bg-dim', `${Math.round(r.background_dim * 100)}%`);
-  setRange('#opt-music-vol', Math.round(opts.music_volume * 100), '#val-music-vol', `${Math.round(opts.music_volume * 100)}%`);
-  setRange('#opt-hitsound-vol', Math.round(opts.hitsound_volume * 100), '#val-hitsound-vol', `${Math.round(opts.hitsound_volume * 100)}%`);
-  setRange('#opt-cursor-size', r.cursor_size.toFixed(2), '#val-cursor-size', `${r.cursor_size.toFixed(2)}×`);
-
-  // Checkboxes
-  const setCheck = (id, checked) => {
-    const elNode = qs(id);
-    if (elNode) elNode.checked = Boolean(checked);
-  };
-  setCheck('#opt-cursor-trail', r.cursor_trail);
-  setCheck('#opt-beatmap-colors', r.beatmap_colors);
-  setCheck('#opt-undim-breaks', r.undim_in_breaks);
-  setCheck('#opt-hit-judgments', r.hit_judgments);
-  setCheck('#opt-hide-300s', r.hide_300s);
-  setCheck('#opt-follow-points', r.follow_points);
-  setCheck('#opt-skip-intro', opts.skip_intro);
-  setCheck('#opt-hw-encoding', opts.hardware_encoding);
-
-  // Selects
-  qs('#opt-codec').value = opts.codec;
-  qs('#opt-quality').value = opts.quality;
-
-  // HUD
-  for (const key of HUD_KEYS) {
-    const box = qs(`#hud-${key}`);
-    if (box) box.checked = Boolean(r.hud[key]);
-  }
-}
-
-function setupOptionsPanel() {
-  buildSegmentedGroup(
-    qs('#resolution-group'),
-    'resolution',
-    RESOLUTION_PRESETS.map((p) => ({ value: p.id, label: p.label })),
-    () => resolutionIdFor(state.prefs.options.render.width, state.prefs.options.render.height),
-    (resId) => {
-      const preset = RESOLUTION_PRESETS.find((p) => p.id === resId);
-      if (preset) {
-        state.prefs.options.render.width = preset.width;
-        state.prefs.options.render.height = preset.height;
-      }
-    },
-  );
-
-  buildSegmentedGroup(
-    qs('#fps-group'),
-    'fps',
-    FPS_OPTIONS.map((fps) => ({ value: fps, label: String(fps) })),
-    () => state.prefs.options.render.fps,
-    (fps) => {
-      state.prefs.options.render.fps = Number(fps);
-    },
-  );
-
-  // Codec select options
-  const codecSelect = qs('#opt-codec');
-  clearChildren(codecSelect);
-  const codecLabels = {
-    h264: t('options.codecH264'),
-    hevc: t('options.codecHevc'),
-    av1: t('options.codecAv1'),
-  };
-  for (const c of CODEC_OPTIONS) {
-    codecSelect.appendChild(el('option', { value: c }, codecLabels[c]));
-  }
-  codecSelect.addEventListener('change', () => {
-    state.prefs.options.codec = codecSelect.value;
-    savePreferences(state.prefs);
-  });
-
-  // Quality select options
-  const qualitySelect = qs('#opt-quality');
-  clearChildren(qualitySelect);
-  const qualityLabels = {
-    low: t('options.qualityLow'),
-    standard: t('options.qualityStandard'),
-    high: t('options.qualityHigh'),
-  };
-  for (const q of QUALITY_OPTIONS) {
-    qualitySelect.appendChild(el('option', { value: q }, qualityLabels[q]));
-  }
-  qualitySelect.addEventListener('change', () => {
-    state.prefs.options.quality = qualitySelect.value;
-    savePreferences(state.prefs);
-  });
-
-  // Sliders
-  qs('#opt-bg-dim').addEventListener('input', (ev) => {
-    const pct = Number(ev.target.value);
-    state.prefs.options.render.background_dim = pct / 100;
-    qs('#val-bg-dim').textContent = `${pct}%`;
-    savePreferences(state.prefs);
-  });
-
-  qs('#opt-music-vol').addEventListener('input', (ev) => {
-    const pct = Number(ev.target.value);
-    state.prefs.options.music_volume = pct / 100;
-    qs('#val-music-vol').textContent = `${pct}%`;
-    savePreferences(state.prefs);
-  });
-
-  qs('#opt-hitsound-vol').addEventListener('input', (ev) => {
-    const pct = Number(ev.target.value);
-    state.prefs.options.hitsound_volume = pct / 100;
-    qs('#val-hitsound-vol').textContent = `${pct}%`;
-    savePreferences(state.prefs);
-  });
-
-  qs('#opt-cursor-size').addEventListener('input', (ev) => {
-    const val = Number(ev.target.value);
-    state.prefs.options.render.cursor_size = val;
-    qs('#val-cursor-size').textContent = `${val.toFixed(2)}×`;
-    savePreferences(state.prefs);
-  });
-
-  // Checkboxes
-  const bindBool = (selector, setter) => {
-    qs(selector).addEventListener('change', (ev) => {
-      setter(ev.target.checked);
+function setupSettings() {
+  state.settingsPanel = createSettingsPanel(qs('#settings-panel'), {
+    getOptions: () => state.prefs.options,
+    setOptions: (nextOptions) => {
+      state.prefs.options = normalizeOptions(nextOptions);
       savePreferences(state.prefs);
-    });
-  };
-  bindBool('#opt-cursor-trail', (v) => { state.prefs.options.render.cursor_trail = v; });
-  bindBool('#opt-beatmap-colors', (v) => { state.prefs.options.render.beatmap_colors = v; });
-  bindBool('#opt-undim-breaks', (v) => { state.prefs.options.render.undim_in_breaks = v; });
-  bindBool('#opt-hit-judgments', (v) => { state.prefs.options.render.hit_judgments = v; });
-  bindBool('#opt-hide-300s', (v) => { state.prefs.options.render.hide_300s = v; });
-  bindBool('#opt-follow-points', (v) => { state.prefs.options.render.follow_points = v; });
-  bindBool('#opt-skip-intro', (v) => { state.prefs.options.skip_intro = v; });
-  bindBool('#opt-hw-encoding', (v) => { state.prefs.options.hardware_encoding = v; });
-
-  buildHudGrid();
-
-  qs('#hud-all-btn').addEventListener('click', () => {
-    for (const key of HUD_KEYS) state.prefs.options.render.hud[key] = true;
-    syncOptionsUI();
-    savePreferences(state.prefs);
+    },
   });
-
-  qs('#hud-minimal-btn').addEventListener('click', () => {
-    const keep = new Set(['combo', 'accuracy', 'key_overlay']);
-    for (const key of HUD_KEYS) state.prefs.options.render.hud[key] = keep.has(key);
-    syncOptionsUI();
-    savePreferences(state.prefs);
-  });
-
-  qs('#reset-options-btn').addEventListener('click', () => {
-    state.prefs.options = defaultOptions();
-    syncOptionsUI();
-    savePreferences(state.prefs);
-  });
-
-  syncOptionsUI();
 }
 
 /* ─────────────────────────── Submit & Progress ─────────────────────────── */
@@ -915,8 +629,8 @@ function init() {
   applyStaticStrings();
   setupDropzone();
   setupBeatmapPrompt();
-  setupSkinControls();
-  setupOptionsPanel();
+  setupSkinGallery();
+  setupSettings();
   setupFormSubmit();
   setupRecentSection();
   loadSkins();

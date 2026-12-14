@@ -137,11 +137,7 @@ pub fn parse_replay(path: &Path) -> ApiResult<Replay> {
         return Err(invalid());
     }
     if replay.mode != GameMode::Osu {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_osu_standard",
-            "Only osu!standard replays are supported.",
-        ));
+        return Err(ApiError::not_standard());
     }
     replay.beatmap_md5.make_ascii_lowercase();
     Ok(replay)

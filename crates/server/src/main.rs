@@ -1,6 +1,7 @@
 mod download;
 mod files;
 mod model;
+mod osu;
 mod queue;
 mod routes;
 mod store;
@@ -13,7 +14,7 @@ use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context, ensure};
 use reqwest::Url;
 
-use download::{Credentials, Downloads};
+use download::Downloads;
 use files::Paths;
 use store::Store;
 
@@ -23,7 +24,7 @@ struct Config {
     web: PathBuf,
     concurrency: usize,
     public_url: Option<Url>,
-    credentials: Option<Credentials>,
+    osu: Option<osu::Config>,
     fake_render: bool,
 }
 
@@ -55,11 +56,57 @@ impl Config {
                 Ok::<_, anyhow::Error>(url)
             })
             .transpose()?;
-        let credentials = match (env::var("OSU_CLIENT_ID"), env::var("OSU_CLIENT_SECRET")) {
-            (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => Some(Credentials {
-                id: id.parse().context("invalid OSU_CLIENT_ID")?,
-                secret,
-            }),
+        let osu = match (env::var("OSU_CLIENT_ID"), env::var("OSU_CLIENT_SECRET")) {
+            (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => {
+                let base = public_url
+                    .as_ref()
+                    .map(|url| url.as_str().trim_end_matches('/').to_owned())
+                    .unwrap_or_else(|| format!("http://localhost:{port}"));
+                let redirect_uri = Url::parse(
+                    &env::var("OSU_REDIRECT_URI")
+                        .unwrap_or_else(|_| format!("{base}/auth/osu/callback")),
+                )
+                .context("invalid OSU_REDIRECT_URI")?;
+                ensure!(
+                    matches!(redirect_uri.scheme(), "http" | "https")
+                        && redirect_uri.host().is_some()
+                        && redirect_uri.username().is_empty()
+                        && redirect_uri.password().is_none()
+                        && redirect_uri.fragment().is_none()
+                        && !redirect_uri.path().contains(';'),
+                    "invalid OSU_REDIRECT_URI"
+                );
+
+                let api_base = Url::parse(
+                    &env::var("OSU_API_BASE").unwrap_or_else(|_| "https://osu.ppy.sh".into()),
+                )
+                .context("invalid OSU_API_BASE")?;
+                let loopback = match api_base.host() {
+                    Some(url::Host::Domain("localhost")) => true,
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                };
+                ensure!(
+                    api_base.host().is_some()
+                        && api_base.username().is_empty()
+                        && api_base.password().is_none()
+                        && api_base.query().is_none()
+                        && api_base.fragment().is_none()
+                        && (api_base.scheme() == "https"
+                            || (api_base.scheme() == "http" && loopback)),
+                    "OSU_API_BASE must use HTTPS or local loopback HTTP"
+                );
+                Some(osu::Config {
+                    id: id.parse().context("invalid OSU_CLIENT_ID")?,
+                    secret,
+                    redirect_uri,
+                    api_base,
+                    admin_token: env::var("OSU_REPLAY_ADMIN_TOKEN")
+                        .ok()
+                        .filter(|value| !value.is_empty()),
+                })
+            }
             _ => None,
         };
         Ok(Self {
@@ -68,7 +115,7 @@ impl Config {
             web: env::var_os("OSU_REPLAY_WEB_DIR").map_or_else(|| "./web".into(), PathBuf::from),
             concurrency,
             public_url,
-            credentials,
+            osu,
             fake_render: env::var("OSU_REPLAY_FAKE_RENDER").as_deref() == Ok("1"),
         })
     }
@@ -94,7 +141,12 @@ impl App {
             public_url: config.public_url,
             fake_render: config.fake_render,
             store: Store::open(&config.data.join("renders.sqlite3"))?,
-            downloads: Downloads::new(config.credentials)?,
+            downloads: Downloads::new(
+                config
+                    .osu
+                    .map(|osu| osu::Osu::open(osu, &config.data))
+                    .transpose()?,
+            )?,
         }))
     }
 }

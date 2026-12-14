@@ -25,11 +25,13 @@ use tower_http::{
 
 use crate::{
     App,
+    download::MirrorMap,
     files::{
         BEATMAP_LIMIT, MULTIPART_OVERHEAD, REPLAY_LIMIT, SKIN_LIMIT, inspect_beatmap, inspect_skin,
         multipart_error, parse_options, parse_replay, persist, read_text, save_field,
     },
     model::{ApiError, ApiResult, RenderStatus, Status, valid_id},
+    osu,
     store::{JobInput, StatusUpdate, create_id_dir},
 };
 
@@ -75,8 +77,26 @@ pub fn router(app: Arc<App>) -> Router {
             cache(req, next, "public, max-age=300")
         }))
         .nest("/api", api)
+        .nest("/auth/osu", Router::new()
+            .route("/login", get(osu::login))
+            .route("/callback", get(osu::callback))
+            .layer(middleware::from_fn(private_auth_response)))
         .with_state(app)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            tracing::debug_span!("request", method = %request.method(), path = request.uri().path())
+        }))
+}
+
+async fn private_auth_response(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn cache(request: Request, next: Next, value: &'static str) -> Response {
@@ -123,8 +143,8 @@ async fn start_render(
         .skin(skin_id.as_deref().unwrap_or("default"))
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::bad("Unknown skin_id."))?;
-    let replay = match (replay, replay_url.filter(|url| !url.trim().is_empty())) {
-        (Some(path), None) => path,
+    let (replay, score_beatmap) = match (replay, replay_url.filter(|url| !url.trim().is_empty())) {
+        (Some(path), None) => (path, None),
         (None, Some(url)) => app.downloads.replay(&url, &app.paths.incoming).await?,
         _ => return Err(ApiError::bad("Provide one replay file or replay_url.")),
     };
@@ -146,10 +166,23 @@ async fn start_render(
     .map_err(ApiError::internal)??;
 
     let mirror = if metadata.is_none() {
+        let from_score = score_beatmap
+            .filter(|map| {
+                map.beatmapset_id > 0
+                    && map
+                        .checksum
+                        .as_ref()
+                        .is_none_or(|checksum| checksum.eq_ignore_ascii_case(&replay.beatmap_md5))
+            })
+            .map(|map| MirrorMap {
+                beatmapset_id: map.beatmapset_id,
+                difficulty_rating: map.difficulty_rating,
+            });
         let map = match app
             .store
             .cached_set(&replay.beatmap_md5)
             .map_err(ApiError::internal)?
+            .or(from_score)
         {
             Some(map) => map,
             None => app.downloads.lookup(&replay.beatmap_md5).await?,

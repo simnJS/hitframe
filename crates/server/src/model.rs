@@ -40,6 +40,14 @@ impl ApiError {
         )
     }
 
+    pub fn not_standard() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_osu_standard",
+            "Only osu!standard replays are supported.",
+        )
+    }
+
     pub fn missing() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "Render not found.")
     }

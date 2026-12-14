@@ -51,6 +51,7 @@ pub fn render(
             work_dir: work_dir.clone(),
             options,
             map_time_range: None,
+            chunks: None,
         },
         on_progress,
         cancel,
